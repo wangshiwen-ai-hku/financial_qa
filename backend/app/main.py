@@ -4,9 +4,10 @@
 1) 加载环境变量（dotenv）。
 2) 配置 CORS，支持前端跨域。
 3) 暴露 /api/chat 接口：
-   - 非流式：返回结构化 JSON Contract。
-   - 流式：预留 SSE StreamingResponse 结构。
-   - 支持图片多模态输入。
+   - 非流式：返回最终回答 + whitebox contract。
+   - 流式：返回 SSE 事件流。
+4) 暴露 /api/chat/plan 接口：
+   - 仅返回 planner 结果，便于前端联调白盒视图。
 """
 
 from __future__ import annotations
@@ -56,24 +57,32 @@ def health() -> dict:
 
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest):
-    """统一聊天入口（v2: 支持图片多模态 + 多工具编排）。
+    """统一聊天入口（v3: answer + whitebox contract）。
 
     路由说明：
-    - req.stream=False：同步返回一次性 JSON（符合 README 契约）。
+    - req.stream=False：同步返回一次性 JSON。
     - req.stream=True：返回 SSE 事件流。
-    - req.image_base64 / req.image_url：可选图片输入，触发图片分析。
+    - 响应主体包含：
+      - answer_markdown：最终回答
+      - whitebox.execution_plan：规划结果
+      - whitebox.execution_trace：执行时间线
+      - whitebox.evidence_cards：前端证据卡片数据
+      - whitebox.reasoning：结构化 reasoning / trace 数据
+    - content_blocks 保留用于向后兼容旧前端。
     """
 
     if req.stream:
         return StreamingResponse(
             router_engine.stream_contract_events(
                 req.query,
+                request_id=req.request_id,
                 image_base64=req.image_base64,
                 image_url=req.image_url,
                 enable_local_rag=req.enable_local_rag,
                 enable_finance_data=req.enable_finance_data,
                 enable_web_search=req.enable_web_search,
                 enable_visualization=req.enable_visualization,
+                thinking_mode=req.thinking_mode,
             ),
             media_type="text/event-stream",
             headers={
@@ -84,6 +93,23 @@ async def chat(req: ChatRequest):
 
     return router_engine.build_contract_response(
         req.query,
+        request_id=req.request_id,
+        image_base64=req.image_base64,
+        image_url=req.image_url,
+        enable_local_rag=req.enable_local_rag,
+        enable_finance_data=req.enable_finance_data,
+        enable_web_search=req.enable_web_search,
+        enable_visualization=req.enable_visualization,
+        thinking_mode=req.thinking_mode,
+    )
+
+
+@app.post("/api/chat/plan")
+async def chat_plan(req: ChatRequest):
+    """仅返回规划结果，供前端在执行前调试 whitebox plan 视图。"""
+
+    execution_plan = router_engine.preview_plan(
+        req.query,
         image_base64=req.image_base64,
         image_url=req.image_url,
         enable_local_rag=req.enable_local_rag,
@@ -91,3 +117,7 @@ async def chat(req: ChatRequest):
         enable_web_search=req.enable_web_search,
         enable_visualization=req.enable_visualization,
     )
+    return {
+        "query": req.query,
+        "execution_plan": execution_plan,
+    }

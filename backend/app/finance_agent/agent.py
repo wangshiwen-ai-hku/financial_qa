@@ -117,6 +117,14 @@ visualize_skill = {
 }
 
 
+ALL_SUBAGENT_SKILLS = {
+    "rag-search-subagent": rag_search_skill,
+    "finance-data-subagent": finance_data_skill,
+    "web-search-subagent": web_search_skill,
+    "visualize-agent": visualize_skill,
+}
+
+
 def create_worker_agent(skill_spec: Dict[str, Any]):
     return create_deep_agent(
         model=skill_spec["model"],
@@ -144,14 +152,23 @@ def create_visualize_agent():
     return create_worker_agent(visualize_skill)
 
 
-def create_finance_agent():
+def create_finance_agent(allowed_subagents: Optional[list[str]] = None):
     """Compatibility wrapper for old runner/debug utilities."""
+
+    if allowed_subagents is None:
+        subagents = list(ALL_SUBAGENT_SKILLS.values())
+    else:
+        subagents = [
+            ALL_SUBAGENT_SKILLS[name]
+            for name in allowed_subagents
+            if name in ALL_SUBAGENT_SKILLS
+        ]
 
     return create_deep_agent(
         model=orchestrator_llm,
         tools=[],
         system_prompt=ORCHESTRATOR_INSTRUCTIONS.format(date=CURRENT_DATE),
-        subagents=[rag_search_skill, finance_data_skill, web_search_skill, visualize_skill],
+        subagents=subagents,
         context_schema=RuntimeContext,
     )
 

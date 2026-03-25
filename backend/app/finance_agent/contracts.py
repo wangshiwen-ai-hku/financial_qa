@@ -26,6 +26,16 @@ class EvidenceItem(BaseModel):
     relevance: Optional[str] = None
 
 
+class ArtifactItem(BaseModel):
+    artifact_type: Literal["evidence", "metric", "chart", "table", "image_analysis", "text", "other"] | str
+    subtype: Optional[str] = None
+    title: str
+    summary: Optional[str] = None
+    content: Dict[str, Any] = Field(default_factory=dict)
+    source: Dict[str, Any] = Field(default_factory=dict)
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
 class PlanStep(BaseModel):
     id: str
     executor_type: Literal["subagent", "direct_tool", "synthesis", "visualization"]
@@ -68,9 +78,12 @@ class FinanceSearchPayload(BaseModel):
 
     query_type: Literal["asset_snapshot", "asset_trend", "asset_causal"]
     objective_data: Optional[Dict[str, Any]] = None
+    summary: str = ""
+    artifacts: List[ArtifactItem] = Field(default_factory=list)
     evidence: List[EvidenceItem] = Field(default_factory=list)
     analysis_notes: str = ""
     uncertainty: Optional[str] = None
+    trace: List[str] = Field(default_factory=list)
     whitebox_trace: List[str] = Field(default_factory=list)
 
 
@@ -90,13 +103,17 @@ class OrchestratorPayload(BaseModel):
 
     route: Literal[
         "finance_search_subagent",
+        "finance_data_subagent",
         "local_rag_tool",
+        "rag_search_subagent",
+        "web_search_subagent",
         "image_analysis_tool",
         "visualize_subagent",
         "mixed",
     ]
     reason: str
     tool_trace: List[str] = Field(default_factory=list)
+    artifacts: List[ArtifactItem] = Field(default_factory=list)
     objective_data: Optional[Dict[str, Any]] = None
     evidence: List[EvidenceItem] = Field(default_factory=list)
     image_analysis: Optional[str] = None
@@ -148,6 +165,142 @@ def extract_json_object(text: str | list[dict[str, Any]]) -> Optional[Dict[str, 
     return None
 
 
+def _normalize_route(route: Any) -> str:
+    raw = str(route or "").strip()
+    if not raw:
+        return "mixed"
+
+    normalized = raw.lower().replace("-", "_")
+    route_aliases = {
+        "finance_search_subagent": "finance_search_subagent",
+        "finance_data_subagent": "finance_data_subagent",
+        "finance_data_agent": "finance_data_subagent",
+        "finance_search_agent": "finance_search_subagent",
+        "local_rag_tool": "local_rag_tool",
+        "rag_search_subagent": "rag_search_subagent",
+        "rag_search_agent": "rag_search_subagent",
+        "web_search_subagent": "web_search_subagent",
+        "web_search_agent": "web_search_subagent",
+        "image_analysis_tool": "image_analysis_tool",
+        "visualize_subagent": "visualize_subagent",
+        "visualize_agent": "visualize_subagent",
+        "mixed": "mixed",
+    }
+    return route_aliases.get(normalized, "mixed")
+
+
+def _infer_evidence_source(item: Dict[str, Any]) -> str:
+    source = item.get("source") or item.get("source_label")
+    if isinstance(source, str) and source.strip():
+        lowered = source.strip().lower()
+        if "web" in lowered or "duckduckgo" in lowered or "news" in lowered:
+            return "web_search"
+        if "finance" in lowered or "yahoo" in lowered or "market" in lowered:
+            return "finance_api"
+        if "rag" in lowered or "local" in lowered:
+            return "local_rag"
+        if "image" in lowered:
+            return "image_analysis"
+        if "subagent" in lowered:
+            return "subagent"
+
+    locator = item.get("locator") or {}
+    if isinstance(locator, dict):
+        locator_type = str(locator.get("locator_type") or "").lower()
+        if locator_type == "web_page":
+            return "web_search"
+        if locator_type == "local_file":
+            return "local_rag"
+        if locator_type == "finance_site":
+            return "finance_api"
+        if locator_type == "image":
+            return "image_analysis"
+
+    if item.get("file_path") or item.get("file_name"):
+        return "local_rag"
+    if item.get("url"):
+        return "web_search"
+    return "subagent"
+
+
+def _normalize_evidence_item(item: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(item, dict):
+        return None
+
+    locator = item.get("locator") or {}
+    metadata = dict(item.get("metadata") or {})
+
+    title = item.get("title") or metadata.get("title") or "Untitled evidence"
+    snippet = (
+        item.get("snippet")
+        or item.get("content")
+        or item.get("highlight_text")
+        or item.get("summary")
+        or metadata.get("snippet")
+        or ""
+    )
+    url = item.get("url")
+    if not url and isinstance(locator, dict):
+        url = locator.get("url")
+
+    published_at = item.get("published_at") or metadata.get("published_at")
+    relevance = item.get("relevance") or metadata.get("relevance")
+    source = _infer_evidence_source(item)
+
+    normalized = {
+        "title": str(title),
+        "snippet": str(snippet),
+        "url": str(url) if isinstance(url, str) and url else None,
+        "source": source,
+        "published_at": str(published_at) if isinstance(published_at, str) and published_at else None,
+        "relevance": str(relevance) if isinstance(relevance, str) and relevance else None,
+    }
+    return normalized
+
+
+def _normalize_evidence_list(items: Any) -> List[Dict[str, Any]]:
+    if not isinstance(items, list):
+        return []
+    normalized_items: List[Dict[str, Any]] = []
+    for item in items:
+        normalized = _normalize_evidence_item(item)
+        if normalized:
+            normalized_items.append(normalized)
+    return normalized_items
+
+
+def _normalize_artifact_item(item: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(item, dict):
+        return None
+    artifact_type = str(item.get("artifact_type") or "other").strip() or "other"
+    title = str(item.get("title") or "Untitled artifact")
+    summary = item.get("summary")
+    content = item.get("content") if isinstance(item.get("content"), dict) else {}
+    source = item.get("source") if isinstance(item.get("source"), dict) else {}
+    metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    subtype = item.get("subtype")
+    return {
+        "artifact_type": artifact_type,
+        "subtype": str(subtype) if isinstance(subtype, str) and subtype else None,
+        "title": title,
+        "summary": str(summary) if isinstance(summary, str) and summary else None,
+        "content": content,
+        "source": source,
+        "metadata": metadata,
+    }
+
+
+def _normalize_artifact_list(items: Any) -> List[Dict[str, Any]]:
+    if not isinstance(items, list):
+        return []
+    normalized_items: List[Dict[str, Any]] = []
+    for item in items:
+        normalized = _normalize_artifact_item(item)
+        if normalized:
+            normalized_items.append(normalized)
+    return normalized_items
+
+
 def parse_finance_search_payload(raw: str | Dict[str, Any]) -> FinanceSearchPayload:
     """Parse a structured payload from subagent output."""
 
@@ -164,6 +317,10 @@ def parse_finance_search_payload(raw: str | Dict[str, Any]) -> FinanceSearchPayl
                 "uncertainty": "subagent_output_not_json",
                 "whitebox_trace": ["subagent returned unstructured text"],
             }
+    data["evidence"] = _normalize_evidence_list(data.get("evidence"))
+    data["artifacts"] = _normalize_artifact_list(data.get("artifacts"))
+    if not data.get("trace") and isinstance(data.get("whitebox_trace"), list):
+        data["trace"] = data.get("whitebox_trace")
     return FinanceSearchPayload.model_validate(data)
 
 
@@ -251,4 +408,7 @@ def parse_orchestrator_payload(raw: str | Dict[str, Any]) -> OrchestratorPayload
                 "visualization": None,
                 "final_answer_markdown": raw.strip(),
             }
+    data["route"] = _normalize_route(data.get("route"))
+    data["evidence"] = _normalize_evidence_list(data.get("evidence"))
+    data["artifacts"] = _normalize_artifact_list(data.get("artifacts"))
     return OrchestratorPayload.model_validate(data)

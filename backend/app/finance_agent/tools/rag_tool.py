@@ -526,6 +526,19 @@ def _format_docs_to_sources(docs: Sequence[Document]) -> List[Dict[str, str]]:
                 "snippet": snippet,
                 "url": None,
                 "source": "Local RAG",
+                "file_path": source_path or None,
+                "file_name": source_file,
+                "page_number": int(page) if page.isdigit() else None,
+                "chunk_type": str(chunk_type),
+                "highlight_text": snippet,
+                "metadata": {
+                    "source": source_path or None,
+                    "source_file": source_file,
+                    "page": int(page) if page.isdigit() else None,
+                    "chunk_type": str(chunk_type),
+                    "company": company or None,
+                    "year": year or None,
+                },
             }
         )
     return sources

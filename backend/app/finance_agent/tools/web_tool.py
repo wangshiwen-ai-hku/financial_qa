@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlparse
 from typing import Any, Dict, List
 
 # from duckduckgo_search import DDGS
@@ -52,6 +53,11 @@ def web_search_tool(query: str, max_results: int = 3) -> Dict[str, Any]:
                         "snippet": snippet or "(no snippet)",
                         "url": url,
                         "source": "Web Search (DuckDuckGo)",
+                        "highlight_text": snippet or "(no snippet)",
+                        "metadata": {
+                            "query": query,
+                            "domain": urlparse(url).netloc if url else None,
+                        },
                     }
                 )
                 if len(sources) >= max_results:
@@ -70,6 +76,11 @@ def web_search_tool(query: str, max_results: int = 3) -> Dict[str, Any]:
                     "snippet": f"duckduckgo-search 调用失败: {exc}",
                     "url": "",
                     "source": "Web Search (DuckDuckGo)",
+                    "highlight_text": f"duckduckgo-search 调用失败: {exc}",
+                    "metadata": {
+                        "query": query,
+                        "domain": None,
+                    },
                 }
             ],
             "error": str(exc),

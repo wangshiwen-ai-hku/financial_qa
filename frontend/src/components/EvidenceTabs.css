@@ -1,0 +1,452 @@
+/* EvidenceTabs styles */
+
+.evidence-panel {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-card);
+  overflow: hidden;
+}
+
+.evidence-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-bg-tertiary);
+  overflow-x: auto;
+}
+
+.evidence-label {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-text-primary);
+  white-space: nowrap;
+}
+
+.evidence-tabs {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.evidence-tab {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 12px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: all var(--duration-fast) var(--ease-out);
+  white-space: nowrap;
+}
+
+.evidence-tab:hover {
+  border-color: var(--color-border-light);
+  color: var(--color-text-secondary);
+}
+
+.evidence-tab.active {
+  background: color-mix(in srgb, var(--tab-color, var(--color-accent)) 12%, transparent);
+  border-color: color-mix(in srgb, var(--tab-color, var(--color-accent)) 40%, transparent);
+  color: var(--tab-color, var(--color-accent));
+}
+
+.evidence-count {
+  font-size: 10px;
+  background: var(--color-bg-tertiary);
+  padding: 0 5px;
+  border-radius: var(--radius-full);
+  min-width: 16px;
+  text-align: center;
+}
+
+.evidence-tab.active .evidence-count {
+  background: color-mix(in srgb, var(--tab-color, var(--color-accent)) 20%, transparent);
+}
+
+/* ── Cards list ── */
+.evidence-cards-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  background: var(--color-border);
+}
+
+/* ── Single card ── */
+.evidence-card {
+  background: var(--color-bg-card);
+  padding: var(--space-3) var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  transition: background var(--duration-fast);
+}
+
+.evidence-card:hover {
+  background: var(--color-bg-hover);
+}
+
+.evidence-card.focused {
+  background: color-mix(in srgb, var(--card-color, var(--color-accent)) 6%, var(--color-bg-card));
+  box-shadow: inset 3px 0 0 var(--card-color, var(--color-accent));
+}
+
+.ec-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ec-ref-index {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--color-accent);
+  background: var(--color-bg-primary);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-full);
+  padding: 1px 7px;
+}
+
+.ec-type-badge {
+  font-size: var(--text-sm);
+}
+
+.ec-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--card-color, var(--color-text-primary));
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ec-source {
+  font-size: 10px;
+  color: var(--color-text-dim);
+  background: var(--color-bg-tertiary);
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+  white-space: nowrap;
+}
+
+.ec-summary {
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+}
+
+.ec-snippet {
+  background: var(--color-bg-primary);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.ec-snippet pre {
+  padding: var(--space-2) var(--space-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.ec-expand-btn {
+  width: 100%;
+  padding: 4px;
+  border: none;
+  border-top: 1px solid var(--color-border);
+  background: var(--color-bg-tertiary);
+  color: var(--color-accent);
+  font-size: 11px;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: background var(--duration-fast);
+}
+
+.ec-expand-btn:hover {
+  background: var(--color-bg-hover);
+}
+
+.ec-highlight {
+  background: color-mix(in srgb, var(--card-color, var(--color-accent)) 6%, transparent);
+  border-left: 3px solid var(--card-color, var(--color-accent));
+  padding: var(--space-2) var(--space-3);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+}
+
+.ec-highlight-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--card-color, var(--color-accent));
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.ec-highlight p {
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+  margin-top: 2px;
+  line-height: 1.5;
+}
+
+.ec-footer {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.ec-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--color-accent);
+  text-decoration: none;
+  transition: color var(--duration-fast);
+}
+
+.ec-link:hover {
+  color: var(--color-accent-hover);
+  text-decoration: underline;
+}
+
+.ec-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.ec-page {
+  font-size: 10px;
+  background: var(--color-bg-tertiary);
+  padding: 0 4px;
+  border-radius: var(--radius-sm);
+}
+
+.ec-relevance {
+  font-size: 10px;
+  color: var(--color-text-dim);
+  margin-left: auto;
+}
+
+.finance-card {
+  gap: var(--space-3);
+}
+
+.finance-source-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--color-finance) 18%, var(--color-border));
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-finance) 6%, var(--color-bg-primary));
+}
+
+.finance-source-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.finance-source-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--color-finance);
+}
+
+.finance-source-date {
+  font-size: 10px;
+  color: var(--color-text-dim);
+}
+
+.finance-source-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: var(--radius-full);
+  border: 1px solid color-mix(in srgb, var(--color-finance) 28%, transparent);
+  background: color-mix(in srgb, var(--color-finance) 10%, transparent);
+  color: var(--color-finance);
+  text-decoration: none;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.finance-source-link:hover {
+  background: color-mix(in srgb, var(--color-finance) 16%, transparent);
+}
+
+.finance-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--space-2);
+}
+
+.finance-metric-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-finance) 8%, var(--color-bg-card));
+  border: 1px solid color-mix(in srgb, var(--color-finance) 20%, var(--color-border));
+}
+
+.finance-metric-label {
+  font-size: 10px;
+  color: var(--color-text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.finance-metric-value {
+  font-size: var(--text-sm);
+  font-weight: 700;
+  color: var(--color-finance);
+}
+
+.finance-snippet-panel {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-primary);
+  overflow: hidden;
+}
+
+.finance-snippet-header {
+  padding: 6px 10px;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--color-finance);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  border-bottom: 1px solid var(--color-border);
+  background: color-mix(in srgb, var(--color-finance) 8%, transparent);
+}
+
+.finance-snippet-panel pre {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.finance-chart-panel {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-primary);
+  overflow: hidden;
+}
+
+.finance-chart-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-border);
+  background: color-mix(in srgb, var(--color-finance) 8%, transparent);
+}
+
+.finance-chart-value {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-finance);
+}
+
+.finance-chart-svg {
+  width: 100%;
+  height: 140px;
+  display: block;
+  background:
+    linear-gradient(to bottom, transparent 24%, rgba(0,0,0,0.03) 25%, transparent 26%) 0 0 / 100% 33%,
+    var(--color-bg-card);
+}
+
+.finance-chart-line {
+  fill: none;
+  stroke: var(--color-finance);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.finance-chart-dot {
+  fill: var(--color-finance);
+  cursor: pointer;
+  transition: transform var(--duration-fast), fill var(--duration-fast);
+}
+
+.finance-chart-dot.active {
+  fill: color-mix(in srgb, var(--color-finance) 70%, black);
+}
+
+.finance-chart-dot:hover {
+  transform: scale(1.1);
+}
+
+.finance-chart-tooltip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px 0;
+  background: var(--color-bg-card);
+}
+
+.finance-tooltip-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-full);
+  padding: 4px 8px;
+  font-size: 10px;
+  color: var(--color-finance);
+  border: 1px solid color-mix(in srgb, var(--color-finance) 25%, transparent);
+  background: color-mix(in srgb, var(--color-finance) 8%, transparent);
+}
+
+.finance-chart-axis {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--color-border);
+  background: var(--color-bg-card);
+}
+
+.finance-chart-axis-btn {
+  border: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-text-muted);
+  border-radius: var(--radius-full);
+  padding: 3px 8px;
+  font-size: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.finance-chart-axis-btn.active {
+  border-color: color-mix(in srgb, var(--color-finance) 40%, transparent);
+  background: color-mix(in srgb, var(--color-finance) 10%, transparent);
+  color: var(--color-finance);
+}

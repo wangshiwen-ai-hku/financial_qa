@@ -10,8 +10,10 @@ from pydantic import BaseModel, Field
 class ChatRequest(BaseModel):
     """聊天请求体（支持多模态）。"""
 
+    request_id: Optional[str] = Field(None, description="前端生成的请求 ID，用于流式事件和最终响应对齐。")
     query: str = Field(..., min_length=1, description="用户输入的问题")
     stream: bool = Field(False, description="是否使用 SSE 流式返回")
+    thinking_mode: bool = Field(True, description="是否返回结构化 whitebox reasoning / trace。默认开启。")
     image_base64: Optional[str] = Field(None, description="Base64 编码的图片数据。支持 PNG/JPEG/WEBP。")
     image_url: Optional[str] = Field(None, description="图片的 URL 地址。与 image_base64 二选一即可。")
     enable_local_rag: bool = Field(True, description="是否允许本地知识库检索。默认开启。")
@@ -68,7 +70,7 @@ class ImageAnalysisBlock(BaseModel):
 class ToolExecutionBlock(BaseModel):
     type: Literal["tool_execution"]
     tool_name: str
-    status: Literal["success", "failed", "skipped"]
+    status: Literal["running", "success", "failed", "skipped"]
     summary: Optional[str] = None
 
 
@@ -121,6 +123,7 @@ class EvidenceLocator(BaseModel):
 
 class EvidenceCard(BaseModel):
     id: str
+    reference_index: Optional[int] = None
     evidence_type: Literal["local_rag", "web_search", "finance_data", "image_analysis", "subagent"]
     title: str
     summary: Optional[str] = None
@@ -131,6 +134,20 @@ class EvidenceCard(BaseModel):
     highlight_text: Optional[str] = None
     locator: EvidenceLocator
     metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class RuntimeArtifact(BaseModel):
+    artifact_id: str
+    artifact_type: Literal["evidence", "metric", "chart", "table", "image_analysis", "text", "other"]
+    subtype: Optional[str] = None
+    title: str
+    summary: Optional[str] = None
+    content: Dict[str, Any] = Field(default_factory=dict)
+    source: Dict[str, Any] = Field(default_factory=dict)
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+    produced_by: Optional[str] = None
+    step_id: Optional[str] = None
+    reference_index: Optional[int] = None
 
 
 class ReasoningEntry(BaseModel):
@@ -146,13 +163,58 @@ class ExecutionTraceStep(BaseModel):
     stage: Literal["planner", "subagent", "visualization", "synthesis"]
     executor_type: str
     executor_name: str
-    status: Literal["success", "failed", "skipped"]
+    status: Literal["running", "success", "failed", "skipped"]
     title: str
     summary: Optional[str] = None
     depends_on: List[str] = Field(default_factory=list)
     parallel_group: Optional[str] = None
     whitebox_trace: List[str] = Field(default_factory=list)
     raw_output: Optional[Dict[str, Any]] = None
+
+
+class RuntimeStep(BaseModel):
+    step_id: str
+    executor_name: str
+    executor_type: str
+    status: Literal["pending", "running", "success", "failed", "skipped"]
+    title: str
+    summary: Optional[str] = None
+    depends_on: List[str] = Field(default_factory=list)
+    parallel_group: Optional[str] = None
+    trace: List[str] = Field(default_factory=list)
+    objective_data: Optional[Dict[str, Any]] = None
+    artifacts: List[RuntimeArtifact] = Field(default_factory=list)
+    raw_output: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+class RuntimeEvent(BaseModel):
+    event: Literal[
+        "status",
+        "plan_ready",
+        "step_started",
+        "step_progress",
+        "step_completed",
+        "artifact_emitted",
+        "reasoning",
+        "completed",
+        "error",
+    ]
+    run_id: Optional[str] = None
+    step_id: Optional[str] = None
+    sequence: int
+    payload: Dict[str, Any] = Field(default_factory=dict)
+
+
+class RuntimePayload(BaseModel):
+    run_id: Optional[str] = None
+    status: Literal["processing", "completed", "failed"] = "processing"
+    execution_plan: Optional[ExecutionPlanView] = None
+    steps: List[RuntimeStep] = Field(default_factory=list)
+    events: List[RuntimeEvent] = Field(default_factory=list)
+    reasoning: List[ReasoningEntry] = Field(default_factory=list)
+    artifacts: List[RuntimeArtifact] = Field(default_factory=list)
+    layout_hints: Optional["FrontendLayoutHints"] = None
 
 
 class FrontendLayoutHints(BaseModel):
@@ -163,6 +225,8 @@ class FrontendLayoutHints(BaseModel):
 
 
 class WhiteboxPayload(BaseModel):
+    runtime: Optional[RuntimePayload] = None
+    artifacts: List[RuntimeArtifact] = Field(default_factory=list)
     execution_plan: Optional[ExecutionPlanView] = None
     execution_trace: List[ExecutionTraceStep] = Field(default_factory=list)
     reasoning: List[ReasoningEntry] = Field(default_factory=list)
@@ -172,6 +236,7 @@ class WhiteboxPayload(BaseModel):
 
 
 class ChatResponse(BaseModel):
+    request_id: Optional[str] = None
     message_id: str
     role: Literal["assistant"]
     status: Literal["completed", "processing"]
@@ -184,5 +249,5 @@ def dump_model(model: BaseModel) -> Dict[str, Any]:
     """兼容 Pydantic v1/v2 的字典导出。"""
 
     if hasattr(model, "model_dump"):
-        return model.model_dump()
+        return model.model_dump(mode="json", warnings=False)
     return model.dict()
