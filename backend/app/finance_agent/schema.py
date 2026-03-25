@@ -1,0 +1,188 @@
+"""HTTP contracts for finance agent whitebox chat responses."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Literal, Optional, Union
+
+from pydantic import BaseModel, Field
+
+
+class ChatRequest(BaseModel):
+    """聊天请求体（支持多模态）。"""
+
+    query: str = Field(..., min_length=1, description="用户输入的问题")
+    stream: bool = Field(False, description="是否使用 SSE 流式返回")
+    image_base64: Optional[str] = Field(None, description="Base64 编码的图片数据。支持 PNG/JPEG/WEBP。")
+    image_url: Optional[str] = Field(None, description="图片的 URL 地址。与 image_base64 二选一即可。")
+    enable_local_rag: bool = Field(True, description="是否允许本地知识库检索。默认开启。")
+    enable_finance_data: bool = Field(True, description="是否允许金融行情/历史价格检索。默认开启。")
+    enable_web_search: bool = Field(False, description="是否允许联网搜索公开网页/新闻。默认关闭。")
+    enable_visualization: bool = Field(False, description="是否允许生成可视化结果。默认关闭。")
+
+
+class StatusIndicatorBlock(BaseModel):
+    type: Literal["status_indicator"]
+    content: str
+
+
+class ObjectiveDataBlock(BaseModel):
+    type: Literal["objective_data"]
+    data_source: str
+    content: Dict[str, Any]
+    source_label: Optional[str] = None
+    source_url: Optional[str] = None
+
+
+class RAGEvidenceSource(BaseModel):
+    title: str
+    snippet: str
+    url: Optional[str] = None
+    source: Optional[str] = None
+    published_at: Optional[str] = None
+    source_type: Optional[str] = None
+    file_path: Optional[str] = None
+    file_name: Optional[str] = None
+    page_number: Optional[int] = None
+    chunk_type: Optional[str] = None
+    highlight_text: Optional[str] = None
+    relevance: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class RAGEvidenceBlock(BaseModel):
+    type: Literal["rag_evidence"]
+    sources: List[RAGEvidenceSource]
+
+
+class LLMSummaryBlock(BaseModel):
+    type: Literal["llm_summary"]
+    content: str
+
+
+class ImageAnalysisBlock(BaseModel):
+    type: Literal["image_analysis"]
+    analysis: str
+    image_url: Optional[str] = None
+
+
+class ToolExecutionBlock(BaseModel):
+    type: Literal["tool_execution"]
+    tool_name: str
+    status: Literal["success", "failed", "skipped"]
+    summary: Optional[str] = None
+
+
+class HTMLRenderBlock(BaseModel):
+    type: Literal["html_render"]
+    html_content: str
+    description: Optional[str] = None
+    chart_type: Optional[str] = None
+    title: Optional[str] = None
+
+
+ContentBlock = Union[
+    StatusIndicatorBlock,
+    ObjectiveDataBlock,
+    RAGEvidenceBlock,
+    LLMSummaryBlock,
+    ImageAnalysisBlock,
+    ToolExecutionBlock,
+    HTMLRenderBlock,
+]
+
+
+class PlanStepView(BaseModel):
+    id: str
+    executor_type: str
+    executor_name: str
+    goal: str
+    action_input: str
+    depends_on: List[str] = Field(default_factory=list)
+    parallel_group: Optional[str] = None
+
+
+class ExecutionPlanView(BaseModel):
+    intent: str
+    reasoning: str
+    requires_visualization: bool = False
+    synthesis_requirements: List[str] = Field(default_factory=list)
+    steps: List[PlanStepView] = Field(default_factory=list)
+
+
+class EvidenceLocator(BaseModel):
+    locator_type: Literal["local_file", "web_page", "finance_site", "image", "tool_output"]
+    label: Optional[str] = None
+    url: Optional[str] = None
+    file_path: Optional[str] = None
+    file_name: Optional[str] = None
+    page_number: Optional[int] = None
+    chunk_type: Optional[str] = None
+
+
+class EvidenceCard(BaseModel):
+    id: str
+    evidence_type: Literal["local_rag", "web_search", "finance_data", "image_analysis", "subagent"]
+    title: str
+    summary: Optional[str] = None
+    snippet: str
+    source_label: Optional[str] = None
+    published_at: Optional[str] = None
+    relevance: Optional[str] = None
+    highlight_text: Optional[str] = None
+    locator: EvidenceLocator
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ReasoningEntry(BaseModel):
+    id: str
+    stage: str
+    kind: Literal["planner_reasoning", "analysis_notes", "whitebox_trace", "synthesis", "log"]
+    content: str
+
+
+class ExecutionTraceStep(BaseModel):
+    step_id: str
+    sequence: int
+    stage: Literal["planner", "subagent", "visualization", "synthesis"]
+    executor_type: str
+    executor_name: str
+    status: Literal["success", "failed", "skipped"]
+    title: str
+    summary: Optional[str] = None
+    depends_on: List[str] = Field(default_factory=list)
+    parallel_group: Optional[str] = None
+    whitebox_trace: List[str] = Field(default_factory=list)
+    raw_output: Optional[Dict[str, Any]] = None
+
+
+class FrontendLayoutHints(BaseModel):
+    answer_panel_order: List[str] = Field(default_factory=list)
+    evidence_tabs: List[str] = Field(default_factory=list)
+    default_expanded_trace_steps: List[str] = Field(default_factory=list)
+    preferred_layout: Literal["two_column", "single_column"] = "two_column"
+
+
+class WhiteboxPayload(BaseModel):
+    execution_plan: Optional[ExecutionPlanView] = None
+    execution_trace: List[ExecutionTraceStep] = Field(default_factory=list)
+    reasoning: List[ReasoningEntry] = Field(default_factory=list)
+    evidence_cards: List[EvidenceCard] = Field(default_factory=list)
+    visualization: Optional[HTMLRenderBlock] = None
+    layout_hints: Optional[FrontendLayoutHints] = None
+
+
+class ChatResponse(BaseModel):
+    message_id: str
+    role: Literal["assistant"]
+    status: Literal["completed", "processing"]
+    answer_markdown: str = ""
+    content_blocks: List[ContentBlock] = Field(default_factory=list)
+    whitebox: Optional[WhiteboxPayload] = None
+
+
+def dump_model(model: BaseModel) -> Dict[str, Any]:
+    """兼容 Pydantic v1/v2 的字典导出。"""
+
+    if hasattr(model, "model_dump"):
+        return model.model_dump()
+    return model.dict()
