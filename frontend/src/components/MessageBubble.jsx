@@ -9,10 +9,31 @@ import EvidenceTabs from './EvidenceTabs';
 import './MessageBubble.css';
 
 function linkifyCitations(markdown = '') {
-  return String(markdown).replace(/(?<!\])\[(\d+)\](?!\()/g, '[\\[$1\\]](#evidence-ref-$1)');
+  return String(markdown)
+    .replace(/\[ref:([A-Za-z0-9._:-]+)\]/g, '[ref:$1](#artifact-ref-$1)')
+    .replace(/(?<!\])\[(\d+)\](?!\()/g, '[\\[$1\\]](#evidence-ref-$1)');
 }
 
 function CitationLink({ href, children, ...props }) {
+  if (href?.startsWith('#artifact-ref-')) {
+    return (
+      <a
+        {...props}
+        href={href}
+        onClick={(event) => {
+          event.preventDefault();
+          const artifactId = href.replace('#artifact-ref-', '');
+          window.dispatchEvent(new CustomEvent('open-evidence-ref', { detail: { artifactId } }));
+          requestAnimationFrame(() => {
+            const target = document.querySelector(`[data-artifact-id="${artifactId}"]`);
+            target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          });
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
   if (href?.startsWith('#evidence-ref-')) {
     return (
       <a

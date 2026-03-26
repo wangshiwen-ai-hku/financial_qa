@@ -147,14 +147,16 @@ export default function EvidenceTabs({ evidenceCards }) {
   useEffect(() => {
     const handler = (event) => {
       const referenceIndex = Number(event.detail?.referenceIndex);
-      if (!referenceIndex) return;
-      const targetCard = evidenceCards.find((card) => card.reference_index === referenceIndex);
+      const artifactId = event.detail?.artifactId;
+      const targetCard = artifactId
+        ? evidenceCards.find((card) => card.id === artifactId)
+        : evidenceCards.find((card) => card.reference_index === referenceIndex);
       if (!targetCard) return;
       const targetTab = TABS.some((tab) => tab.key === targetCard.evidence_type)
         ? targetCard.evidence_type
         : '_other';
       setActiveTab(targetTab);
-      setFocusedReference(referenceIndex);
+      setFocusedReference(targetCard.reference_index || referenceIndex);
     };
     window.addEventListener('open-evidence-ref', handler);
     return () => window.removeEventListener('open-evidence-ref', handler);
@@ -236,7 +238,8 @@ function EvidenceCard({ card, isFocused }) {
 
   return (
     <div
-      id={card.reference_index ? `evidence-ref-${card.reference_index}` : undefined}
+      data-artifact-id={card.id}
+      id={card.reference_index ? `evidence-ref-${card.reference_index}` : (card.id ? `artifact-ref-${card.id}` : undefined)}
       className={`evidence-card ${isFocused ? 'focused' : ''}`}
       style={{ '--card-color': config.color, '--card-bg': config.bg }}
     >
@@ -313,7 +316,8 @@ function FinanceEvidenceCard({ card, isFocused }) {
 
   return (
     <div
-      id={card.reference_index ? `evidence-ref-${card.reference_index}` : undefined}
+      data-artifact-id={card.id}
+      id={card.reference_index ? `evidence-ref-${card.reference_index}` : (card.id ? `artifact-ref-${card.id}` : undefined)}
       className={`evidence-card finance-card ${isFocused ? 'focused' : ''}`}
       style={{ '--card-color': 'var(--color-finance)', '--card-bg': 'var(--color-finance-dim)' }}
     >

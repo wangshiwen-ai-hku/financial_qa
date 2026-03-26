@@ -61,7 +61,7 @@ current_date = datetime.now().strftime("%Y-%m-%d")
 skill_dir = os.path.join(os.path.dirname(__file__), "skills")
 
 orchestrator_llm = get_llm(streaming=False, t=0.0, provider="gemini")
-rag_llm = get_llm(streaming=False, t=0.0, provider="gemini")
+rag_llm = get_llm(streaming=False, t=0.0, provider="volcengine")
 finance_llm = get_llm(streaming=False, t=0.0, provider="volcengine")
 web_llm = get_llm(streaming=False, t=0.0, provider="gemini")
 visualize_llm = get_llm(streaming=False, t=0.0, provider="gemini")

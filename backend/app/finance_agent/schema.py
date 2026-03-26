@@ -20,6 +20,7 @@ class ChatRequest(BaseModel):
     enable_finance_data: bool = Field(True, description="是否允许金融行情/历史价格检索。默认开启。")
     enable_web_search: bool = Field(False, description="是否允许联网搜索公开网页/新闻。默认关闭。")
     enable_visualization: bool = Field(False, description="是否允许生成可视化结果。默认关闭。")
+    conversation_history: List["ConversationMemoryEntry"] = Field(default_factory=list, description="前端传入的多轮对话主消息历史。")
 
 
 class StatusIndicatorBlock(BaseModel):
@@ -150,6 +151,47 @@ class RuntimeArtifact(BaseModel):
     reference_index: Optional[int] = None
 
 
+class EvidenceReference(BaseModel):
+    artifact_id: str
+    reference_index: Optional[int] = None
+    title: str
+    summary: Optional[str] = None
+    evidence_type: Optional[str] = None
+
+
+class ConversationMemoryEntry(BaseModel):
+    message_id: Optional[str] = None
+    role: Literal["user", "assistant"]
+    run_id: Optional[str] = None
+    content: str
+    summary: Optional[str] = None
+    referenced_artifact_ids: List[str] = Field(default_factory=list)
+    evidence_references: List[EvidenceReference] = Field(default_factory=list)
+
+
+class SubagentMessageView(BaseModel):
+    id: str
+    session_id: str
+    step_id: str
+    actor: str
+    sequence: int
+    kind: Literal["assistant", "status", "todo"]
+    visibility: Literal["internal", "shared"] = "internal"
+    content: str
+    activity_id: Optional[str] = None
+    subgraph_label: Optional[str] = None
+
+
+class SubagentSessionView(BaseModel):
+    session_id: str
+    step_id: str
+    executor_name: str
+    status: Literal["pending", "running", "success", "failed", "skipped"]
+    message_ids: List[str] = Field(default_factory=list)
+    artifact_ids: List[str] = Field(default_factory=list)
+    messages: List[SubagentMessageView] = Field(default_factory=list)
+
+
 class ReasoningEntry(BaseModel):
     id: str
     stage: str
@@ -214,6 +256,8 @@ class RuntimePayload(BaseModel):
     events: List[RuntimeEvent] = Field(default_factory=list)
     reasoning: List[ReasoningEntry] = Field(default_factory=list)
     artifacts: List[RuntimeArtifact] = Field(default_factory=list)
+    subagent_sessions: List[SubagentSessionView] = Field(default_factory=list)
+    raw_runtime_events: List[Dict[str, Any]] = Field(default_factory=list)
     layout_hints: Optional["FrontendLayoutHints"] = None
 
 
@@ -242,6 +286,7 @@ class ChatResponse(BaseModel):
     status: Literal["completed", "processing"]
     answer_markdown: str = ""
     content_blocks: List[ContentBlock] = Field(default_factory=list)
+    message_memory: Optional[ConversationMemoryEntry] = None
     whitebox: Optional[WhiteboxPayload] = None
 
 

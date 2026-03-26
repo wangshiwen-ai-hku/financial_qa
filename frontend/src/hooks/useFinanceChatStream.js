@@ -5,6 +5,7 @@ import { useState, useRef, useCallback } from 'react';
 import { chatOnce, streamChat } from '../api/financeChat';
 import {
   normalizeArtifacts,
+  normalizeChunks,
   normalizeEvidenceCards,
   normalizeExecutionPlan,
   normalizeExecutionTrace,
@@ -25,6 +26,17 @@ const INITIAL_WHITEBOX = {
   toolCalls: [],
 };
 
+const DEBUG_WHITEBOX = import.meta.env.DEV;
+
+function debugWhitebox(label, payload) {
+  if (!DEBUG_WHITEBOX) return;
+  if (typeof window !== 'undefined') {
+    window.__WHITEBOX_DEBUG__ = window.__WHITEBOX_DEBUG__ || {};
+    window.__WHITEBOX_DEBUG__[label] = payload;
+  }
+  console.log(`[whitebox] ${label}`, payload);
+}
+
 /**
  * Create a fresh message state object
  */
@@ -40,12 +52,58 @@ function createMessage(role, content = '') {
     whitebox: { ...INITIAL_WHITEBOX },
     rawEvents: [],
     warnings: [],
+    messageMemory: null,
   };
+}
+
+function buildConversationHistory(messages) {
+  return messages.flatMap((message) => {
+    if (message.role === 'user') {
+      return [{
+        message_id: message.id,
+        role: 'user',
+        content: message.content || '',
+        summary: message.content || '',
+      }];
+    }
+    if (message.role !== 'assistant') return [];
+    if (message.messageMemory) {
+      return [message.messageMemory];
+    }
+    const summary = (message.answerMarkdown || '').trim().split('\n')[0] || '';
+    if (!summary) return [];
+    return [{
+      message_id: message.id,
+      role: 'assistant',
+      run_id: message.messageId || null,
+      content: message.answerMarkdown || '',
+      summary,
+      referenced_artifact_ids: (message.whitebox?.evidenceCards || []).map((card) => card.id),
+      evidence_references: (message.whitebox?.evidenceCards || []).slice(0, 8).map((card) => ({
+        artifact_id: card.id,
+        reference_index: card.reference_index,
+        title: card.title,
+        summary: card.summary || card.snippet,
+        evidence_type: card.evidence_type,
+      })),
+    }];
+  });
 }
 
 function matchesRequest(data, requestId) {
   if (!requestId) return false;
   return (data?.request_id || data?.requestId || null) === requestId;
+}
+
+function isTransientStreamError(message = '') {
+  const normalized = String(message || '').toLowerCase();
+  return (
+    normalized.includes('server disconnected without sending a response') ||
+    normalized.includes('remoteprotocolerror') ||
+    normalized.includes('connection reset') ||
+    normalized.includes('timed out') ||
+    normalized.includes('timeout')
+  );
 }
 
 function upsertTraceStep(trace, incoming) {
@@ -56,15 +114,18 @@ function upsertTraceStep(trace, incoming) {
   return next;
 }
 
-function appendStepActivity(trace, stepId, activity) {
+function appendChunkToTrace(trace, stepId, chunk) {
+  const normalizedChunk = normalizeChunks([chunk])[0];
+  if (!normalizedChunk) return trace;
   return trace.map((item) => {
     if (item.stepId !== stepId) return item;
-    const existingActivities = item.rawOutput?.activities || [];
+    const existingChunks = item.rawOutput?.chunks || [];
+    if (existingChunks.some((entry) => entry.id === normalizedChunk.id)) return item;
     return {
       ...item,
       rawOutput: {
         ...(item.rawOutput || {}),
-        activities: [...existingActivities, activity],
+        chunks: [...existingChunks, normalizedChunk],
       },
     };
   });
@@ -80,6 +141,15 @@ function mergeEvidenceCards(existing, incoming) {
     }
   });
   return merged;
+}
+
+function appendRawRuntimeEvent(existingEvents, chunk) {
+  const normalizedChunk = normalizeChunks([chunk])[0];
+  if (!normalizedChunk) return existingEvents || [];
+  const next = [...(existingEvents || [])];
+  if (next.some((item) => item.id === normalizedChunk.id)) return next;
+  next.push(normalizedChunk);
+  return next;
 }
 
 export function useFinanceChatStream() {
@@ -115,6 +185,7 @@ export function useFinanceChatStream() {
       const fallback = await chatOnce({
         requestId,
         query,
+        conversationHistory: buildConversationHistory(messages),
         thinkingMode: options.thinkingMode ?? true,
         enableLocalRag: options.enableLocalRag ?? true,
         enableFinanceData: options.enableFinanceData ?? true,
@@ -130,6 +201,7 @@ export function useFinanceChatStream() {
         requestId,
         answerMarkdown: fallback.answer_markdown || msg.answerMarkdown || '',
         contentBlocks: fallback.content_blocks || msg.contentBlocks || [],
+        messageMemory: fallback.message_memory || msg.messageMemory || null,
         whitebox: normalizeWhiteboxPayload(fallback.whitebox) || msg.whitebox,
         rawEvents: [...msg.rawEvents, { event: 'fallback_completed', data: fallback }],
         warnings: errorMessage ? [...(msg.warnings || []), `流式中断，已自动切换为稳定模式：${errorMessage}`] : msg.warnings,
@@ -138,7 +210,7 @@ export function useFinanceChatStream() {
     } catch {
       return false;
     }
-  }, [updateAssistantMessage]);
+  }, [messages, updateAssistantMessage]);
 
   const sendMessage = useCallback(async (query, options = {}) => {
     if (!query.trim() || isStreaming) return;
@@ -160,9 +232,11 @@ export function useFinanceChatStream() {
     setIsStreaming(true);
 
     try {
+      const conversationHistory = buildConversationHistory(messages);
       const gen = streamChat({
         requestId,
         query,
+        conversationHistory,
         stream: true,
         thinkingMode: options.thinkingMode ?? true,
         enableLocalRag: options.enableLocalRag ?? true,
@@ -175,6 +249,7 @@ export function useFinanceChatStream() {
       for await (const { event, data } of gen) {
         if (controller.signal.aborted || activeRequestIdRef.current !== requestId) break;
         if (!matchesRequest(data, requestId)) continue;
+        debugWhitebox(`event:${event}`, data);
 
         if (event === 'error') {
           const errorMessage = data?.error || '未知错误';
@@ -182,18 +257,20 @@ export function useFinanceChatStream() {
           if (recovered) break;
 
           updateAssistantMessage(requestId, (msg) => {
+            const transient = isTransientStreamError(errorMessage);
             if (hasUsefulAssistantContent(msg)) {
               return {
                 ...msg,
-                status: 'completed',
-                warnings: [...(msg.warnings || []), `部分步骤失败：${errorMessage}`],
+                status: transient ? 'processing' : 'completed',
+                warnings: [...(msg.warnings || []), transient ? `流式连接波动，已保留当前内容：${errorMessage}` : `部分步骤失败：${errorMessage}`],
                 rawEvents: [...msg.rawEvents, { event, data }],
               };
             }
             return {
               ...msg,
-              status: 'error',
-              answerMarkdown: `❌ 错误: ${errorMessage}`,
+              status: transient ? 'processing' : 'error',
+              answerMarkdown: transient ? (msg.answerMarkdown || '') : `❌ 错误: ${errorMessage}`,
+              warnings: transient ? [...(msg.warnings || []), `流式连接波动：${errorMessage}`] : msg.warnings,
               rawEvents: [...msg.rawEvents, { event, data }],
             };
           });
@@ -239,7 +316,7 @@ export function useFinanceChatStream() {
                   parallel_group: step.parallel_group,
                   whitebox_trace: [],
                   raw_output: {
-                    activities: [],
+                    chunks: [],
                     action_input: step.action_input || null,
                   },
                 }))
@@ -279,18 +356,36 @@ export function useFinanceChatStream() {
             }
 
             case 'step_progress': {
+              debugWhitebox('step_progress.summary', {
+                step_id: data.step_id,
+                executor_name: data.executor_name,
+                activity: data.activity,
+              });
+              let updatedTrace = next.whitebox.executionTrace;
+              if (data.chunk) {
+                updatedTrace = appendChunkToTrace(updatedTrace, data.step_id, data.chunk);
+              }
+
               next.whitebox = {
                 ...next.whitebox,
-                executionTrace: appendStepActivity(
-                  next.whitebox.executionTrace,
-                  data.step_id,
-                  data.activity
-                ),
+                runtime: {
+                  ...(next.whitebox.runtime || {}),
+                  rawRuntimeEvents: data.chunk
+                    ? appendRawRuntimeEvent(next.whitebox.runtime?.rawRuntimeEvents, data.chunk)
+                    : next.whitebox.runtime?.rawRuntimeEvents || [],
+                },
+                executionTrace: updatedTrace,
               };
               break;
             }
 
             case 'step_completed': {
+              debugWhitebox('step_completed.summary', {
+                step_id: data.step_id,
+                executor_name: data.executor_name,
+                raw_output: data.raw_output,
+                evidence_cards: data.evidence_cards,
+              });
               const completedTrace = normalizeExecutionTrace([{
                 step_id: data.step_id,
                 executor_name: data.executor_name,
@@ -304,6 +399,7 @@ export function useFinanceChatStream() {
                   objective_data: data.objective_data || null,
                   evidence_cards: data.evidence_cards || [],
                   visualization: data.visualization || null,
+                  chunks: [],
                 },
               }])[0];
               const updatedTrace = upsertTraceStep(next.whitebox.executionTrace, completedTrace);
@@ -346,6 +442,9 @@ export function useFinanceChatStream() {
                 runtime: {
                   ...(next.whitebox.runtime || {}),
                   artifacts: runtimeArtifacts,
+                  rawRuntimeEvents: [
+                    ...(next.whitebox.runtime?.rawRuntimeEvents || []),
+                  ],
                 },
                 artifacts: runtimeArtifacts,
                 executionTrace: updatedTrace,
@@ -371,9 +470,19 @@ export function useFinanceChatStream() {
               next.status = 'completed';
               next.answerMarkdown = data.answer_markdown || '';
               next.contentBlocks = data.content_blocks || [];
+              next.messageMemory = data.message_memory || next.messageMemory || null;
+              debugWhitebox('completed.payload', {
+                message_memory: data.message_memory,
+                runtime_subagent_sessions: data.whitebox?.runtime?.subagent_sessions || data.whitebox?.runtime?.subagentSessions,
+                execution_trace: data.whitebox?.execution_trace || data.whitebox?.executionTrace,
+              });
 
               if (data.whitebox) {
                 const normalizedWhitebox = normalizeWhiteboxPayload(data.whitebox);
+                debugWhitebox('completed.normalized', {
+                  runtime: normalizedWhitebox?.runtime,
+                  executionTrace: normalizedWhitebox?.executionTrace,
+                });
                 next.whitebox = {
                   runtime: normalizedWhitebox?.runtime || next.whitebox.runtime,
                   artifacts: normalizedWhitebox?.artifacts || next.whitebox.artifacts,
@@ -400,17 +509,19 @@ export function useFinanceChatStream() {
         const recovered = await fallbackToNonStreaming(query, options, requestId, err.message);
         if (!recovered) {
           updateAssistantMessage(requestId, (msg) => {
+            const transient = isTransientStreamError(err.message);
             if (hasUsefulAssistantContent(msg)) {
               return {
                 ...msg,
-                status: 'completed',
-                warnings: [...(msg.warnings || []), `连接中断：${err.message}`],
+                status: transient ? 'processing' : 'completed',
+                warnings: [...(msg.warnings || []), transient ? `连接波动，已保留当前内容：${err.message}` : `连接中断：${err.message}`],
               };
             }
             return {
               ...msg,
-              status: 'error',
-              answerMarkdown: `❌ 连接错误: ${err.message}`,
+              status: transient ? 'processing' : 'error',
+              answerMarkdown: transient ? (msg.answerMarkdown || '') : `❌ 连接错误: ${err.message}`,
+              warnings: transient ? [...(msg.warnings || []), `连接波动：${err.message}`] : msg.warnings,
             };
           });
         }
@@ -420,7 +531,7 @@ export function useFinanceChatStream() {
         setIsStreaming(false);
       }
     }
-  }, [fallbackToNonStreaming, hasUsefulAssistantContent, isStreaming, updateAssistantMessage]);
+  }, [fallbackToNonStreaming, hasUsefulAssistantContent, isStreaming, messages, updateAssistantMessage]);
 
   const stopStream = useCallback(() => {
     activeRequestIdRef.current = null;

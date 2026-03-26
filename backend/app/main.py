@@ -76,6 +76,7 @@ async def chat(req: ChatRequest):
             router_engine.stream_contract_events(
                 req.query,
                 request_id=req.request_id,
+                conversation_history=[dump.model_dump() if hasattr(dump, "model_dump") else dump.dict() for dump in req.conversation_history],
                 image_base64=req.image_base64,
                 image_url=req.image_url,
                 enable_local_rag=req.enable_local_rag,
@@ -94,6 +95,7 @@ async def chat(req: ChatRequest):
     return router_engine.build_contract_response(
         req.query,
         request_id=req.request_id,
+        conversation_history=[dump.model_dump() if hasattr(dump, "model_dump") else dump.dict() for dump in req.conversation_history],
         image_base64=req.image_base64,
         image_url=req.image_url,
         enable_local_rag=req.enable_local_rag,

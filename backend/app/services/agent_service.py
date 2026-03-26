@@ -6,18 +6,26 @@ import asyncio
 import ast
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 from uuid import uuid4
 
 from app.finance_agent.agent import create_finance_agent, plan_query
-from app.finance_agent.contracts import extract_json_object, parse_orchestrator_payload, parse_visualization_payload
+from app.finance_agent.contracts import (
+    extract_json_object,
+    parse_orchestrator_payload,
+    parse_subagent_payload,
+    parse_visualization_payload,
+)
 from app.finance_agent.schema import (
     ChatResponse,
+    ConversationMemoryEntry,
     ContentBlock,
     EvidenceCard,
     EvidenceLocator,
+    EvidenceReference,
     ExecutionPlanView,
     ExecutionTraceStep,
     FrontendLayoutHints,
@@ -33,19 +41,62 @@ from app.finance_agent.schema import (
     RuntimePayload,
     RuntimeStep,
     StatusIndicatorBlock,
+    SubagentMessageView,
+    SubagentSessionView,
     ToolExecutionBlock,
     WhiteboxPayload,
     dump_model,
 )
 from app.finance_agent.workflow import FeatureFlags
+from app.utils.colored_logger import init_default_logger, log_agent, log_error, log_state, log_tool
+
+try:
+    import httpx
+except Exception:  # pragma: no cover
+    httpx = None
 
 
-def _log(msg: str) -> None:
-    print(f"[AgentService] {msg}")
+init_default_logger(__name__)
+
+
+def _log(msg: str, *, level: str = "info") -> None:
+    log_agent("AgentService", msg, level=level)
 
 
 def _log_header(title: str) -> None:
-    print(f"\n=== {title} ===")
+    log_state(title, level="info")
+
+
+def _log_error(msg: str) -> None:
+    log_error(f"[AgentService] {msg}")
+
+
+def _json_preview(value: Any, limit: int = 1200) -> str:
+    try:
+        rendered = json.dumps(value, ensure_ascii=False, indent=2)
+    except Exception:
+        rendered = str(value)
+    if len(rendered) <= limit:
+        return rendered
+    return rendered[:limit] + "...<truncated>"
+
+
+def _is_transient_stream_error(exc: Exception) -> bool:
+    message = str(exc or "").lower()
+    transient_markers = [
+        "server disconnected without sending a response",
+        "remoteprotocolerror",
+        "connection reset",
+        "connection aborted",
+        "timed out",
+        "timeout",
+        "temporarily unavailable",
+    ]
+    if any(marker in message for marker in transient_markers):
+        return True
+    if httpx is not None and isinstance(exc, (httpx.TransportError, httpx.TimeoutException)):
+        return True
+    return isinstance(exc, (ConnectionError, TimeoutError, OSError))
 
 
 def _safe_content_text(message: Any) -> str:
@@ -65,9 +116,19 @@ def _safe_content_text(message: Any) -> str:
 
 INLINE_CITATION_RE = re.compile(r"\[\d+\]")
 TODO_LINE_RE = re.compile(r"^\s*(?:- \[.\]|-|\*|\d+\.)\s+(.+)$", re.MULTILINE)
+SIGNED_NUMBER_RE = re.compile(r'([:\[,]\s*)\+(\d+(?:\.\d+)?)')
 
 
 class FinanceAgent:
+    _GENERIC_GRAPH_NODES = {
+        "__start__",
+        "__end__",
+        "branch:to:tools",
+        "call_model",
+        "model",
+        "tools",
+    }
+
     def _build_feature_flags(
         self,
         enable_local_rag: bool = True,
@@ -82,9 +143,36 @@ class FinanceAgent:
             visualization=enable_visualization,
         )
 
-    def _execution_message(self, query: str, execution_plan: Dict[str, Any]) -> str:
+    def _conversation_history_block(self, conversation_history: List[Dict[str, Any]]) -> str:
+        if not conversation_history:
+            return ""
+        lines: List[str] = []
+        for index, item in enumerate(conversation_history[-8:], start=1):
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "unknown")
+            content = str(item.get("content") or "").strip()
+            summary = str(item.get("summary") or "").strip()
+            evidence_refs = item.get("evidence_references") or []
+            ref_summary = ", ".join(
+                f"[{ref.get('reference_index')}] {ref.get('title')}"
+                for ref in evidence_refs[:4]
+                if isinstance(ref, dict) and ref.get("title")
+            )
+            if not content and not summary:
+                continue
+            memory_line = summary or content
+            if ref_summary:
+                memory_line = f"{memory_line}\n证据索引: {ref_summary}"
+            lines.append(f"{index}. {role}: {memory_line}")
+        if not lines:
+            return ""
+        return "Conversation history:\n" + "\n\n".join(lines) + "\n\n"
+
+    def _execution_message(self, query: str, execution_plan: Dict[str, Any], conversation_history: Optional[List[Dict[str, Any]]] = None) -> str:
         execution_plan_json = json.dumps(execution_plan, ensure_ascii=False)
         return (
+            self._conversation_history_block(conversation_history or []) +
             "User query:\n"
             f"{query}\n\n"
             "Validated execution plan:\n"
@@ -110,12 +198,80 @@ class FinanceAgent:
         return None
 
     def _match_plan_step_from_update(self, execution_plan: Dict[str, Any], update_meta: Any, node_name: str) -> Optional[Dict[str, Any]]:
-        meta_text = str(update_meta)
+        namespace_parts = self._extract_namespace_parts(update_meta, node_name)
+        meta_text = " ".join(namespace_parts) if namespace_parts else str(update_meta)
+        for step in execution_plan.get("steps", []):
+            executor_name = step.get("executor_name", "")
+            if executor_name and executor_name in namespace_parts:
+                return step
         for step in execution_plan.get("steps", []):
             executor_name = step.get("executor_name", "")
             if executor_name and executor_name in meta_text:
                 return step
         return self._match_plan_step(execution_plan, node_name)
+
+    def _normalize_namespace_token(self, value: Any) -> Optional[str]:
+        token = str(value or "").strip()
+        if not token:
+            return None
+        return token or None
+
+    def _extract_namespace_parts(self, update_meta: Any, node_name: Optional[str] = None) -> List[str]:
+        parts: List[str] = []
+        if isinstance(update_meta, (list, tuple)):
+            for item in update_meta:
+                normalized = self._normalize_namespace_token(item)
+                if normalized:
+                    parts.append(normalized)
+        else:
+            normalized = self._normalize_namespace_token(update_meta)
+            if normalized:
+                parts.append(normalized)
+        if node_name:
+            normalized = self._normalize_namespace_token(node_name)
+            if normalized:
+                parts.append(normalized)
+        deduped: List[str] = []
+        for part in parts:
+            if not deduped or deduped[-1] != part:
+                deduped.append(part)
+        return deduped
+
+    def _derive_subgraph_key(self, update_meta: Any, node_name: str, executor_name: str) -> str:
+        namespace_parts = self._extract_namespace_parts(update_meta, node_name)
+        relevant_parts: List[str] = []
+        seen_executor = False
+        for part in namespace_parts:
+            if part == executor_name:
+                seen_executor = True
+                continue
+            if part in self._GENERIC_GRAPH_NODES:
+                continue
+            if seen_executor:
+                relevant_parts.append(part)
+        if not relevant_parts:
+            return "main"
+        return "/".join(relevant_parts[:4])
+
+    def _namespace_map_key(self, update_meta: Any, node_name: str) -> str:
+        namespace_parts = self._extract_namespace_parts(update_meta, node_name)
+        if namespace_parts:
+            return " | ".join(namespace_parts)
+        return f"{update_meta!s} | {node_name}"
+
+    def _merge_todo_snapshots(self, existing: Any, incoming: Any) -> List[Dict[str, Any]]:
+        merged: Dict[str, Dict[str, Any]] = {}
+        for item in list(existing or []) + list(incoming or []):
+            if not isinstance(item, dict):
+                continue
+            content = str(item.get("content") or "").strip()
+            if not content:
+                continue
+            merged[content] = {
+                "content": content,
+                "status": str(item.get("status") or merged.get(content, {}).get("status") or "pending"),
+            }
+        return list(merged.values())[:8]
 
     def _parse_todos_payload(self, payload: Any) -> List[Dict[str, Any]]:
         if not isinstance(payload, list):
@@ -175,6 +331,38 @@ class FinanceAgent:
             pass
         return {"raw_text": content.strip()}
 
+    def _extract_lenient_payload(self, content: str) -> Dict[str, Any]:
+        parsed = extract_json_object(content)
+        if isinstance(parsed, dict):
+            return parsed
+
+        candidate = str(content or "").strip()
+        if not candidate:
+            return {}
+
+        if candidate.startswith("```"):
+            candidate = re.sub(r"^```(?:json)?\s*", "", candidate)
+            candidate = re.sub(r"\s*```$", "", candidate)
+
+        start = candidate.find("{")
+        end = candidate.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            candidate = candidate[start : end + 1]
+
+        # Gemini/other models sometimes emit unary plus for numeric literals, which is valid-looking
+        # to humans but invalid JSON.
+        candidate = SIGNED_NUMBER_RE.sub(r"\1\2", candidate)
+
+        try:
+            repaired = json.loads(candidate)
+            if isinstance(repaired, dict):
+                _log("[step_parse] recovered payload via lenient JSON repair")
+                return repaired
+        except Exception:
+            pass
+
+        return {}
+
     def _parse_step_output(self, executor_name: str, content: str) -> Dict[str, Any]:
         if not content:
             return {
@@ -188,29 +376,55 @@ class FinanceAgent:
                 "raw_content": "",
             }
 
-        payload = extract_json_object(content) or {}
-        artifacts = payload.get("artifacts", []) if isinstance(payload.get("artifacts"), list) else []
-        whitebox_trace = payload.get("trace", []) if isinstance(payload.get("trace"), list) else []
-        if not whitebox_trace and isinstance(payload.get("whitebox_trace"), list):
-            whitebox_trace = payload.get("whitebox_trace", [])
+        payload = self._extract_lenient_payload(content)
+        parse_mode = "raw"
+
+        if executor_name == "visualize-agent":
+            normalized = parse_visualization_payload(payload or content).model_dump()
+            parse_mode = "visualization"
+        elif executor_name in {"finance-data-subagent", "rag-search-subagent", "web-search-subagent"}:
+            normalized = parse_subagent_payload(payload or content).model_dump()
+            parse_mode = "subagent"
+        else:
+            normalized = payload or {}
+
+        artifacts = normalized.get("artifacts", []) if isinstance(normalized.get("artifacts"), list) else []
+        whitebox_trace = normalized.get("trace", []) if isinstance(normalized.get("trace"), list) else []
+        if not whitebox_trace and isinstance(normalized.get("whitebox_trace"), list):
+            whitebox_trace = normalized.get("whitebox_trace", [])
         summary = (
-            payload.get("summary")
-            or payload.get("analysis_notes")
-            or payload.get("description")
-            or payload.get("reason")
+            normalized.get("summary")
+            or normalized.get("analysis_notes")
+            or normalized.get("description")
+            or normalized.get("reason")
             or content.strip()
         )
         visualization = None
         if executor_name == "visualize-agent":
             visualization = self._visualization_from_artifacts(artifacts) or (
-                payload.get("visualization") if isinstance(payload.get("visualization"), dict) else None
+                normalized.get("visualization") if isinstance(normalized.get("visualization"), dict) else None
             )
+        _log_header("STEP PARSE RESULT")
+        _log(
+            _json_preview(
+                {
+                    "executor_name": executor_name,
+                    "parse_mode": parse_mode,
+                    "objective_data_present": isinstance(normalized.get("objective_data"), dict) and bool(normalized.get("objective_data")),
+                    "artifact_count": len(artifacts),
+                    "evidence_count": len(normalized.get("evidence", []) or []),
+                    "trace_count": len(whitebox_trace),
+                    "summary_preview": str(summary)[:240],
+                    "normalized_payload": normalized,
+                }
+            )
+        )
         return {
             "summary": summary,
             "whitebox_trace": whitebox_trace,
             "trace": whitebox_trace,
-            "objective_data": payload.get("objective_data") if isinstance(payload.get("objective_data"), dict) else None,
-            "evidence": payload.get("evidence", []) if isinstance(payload.get("evidence"), list) else [],
+            "objective_data": normalized.get("objective_data") if isinstance(normalized.get("objective_data"), dict) else None,
+            "evidence": normalized.get("evidence", []) if isinstance(normalized.get("evidence"), list) else [],
             "artifacts": artifacts,
             "visualization": visualization,
             "raw_content": content,
@@ -707,6 +921,10 @@ class FinanceAgent:
             card = self._runtime_artifact_to_evidence_card(artifact, fallback_index=index)
             if card is not None:
                 cards.append(dump_model(card))
+        _log(
+            f"[evidence_cards] step_id={step_id} executor={executor_name} "
+            f"artifacts={len(artifacts)} cards={len(cards)}"
+        )
         return cards
 
     def _assign_reference_indices(self, evidence_cards: List[EvidenceCard]) -> Dict[str, int]:
@@ -743,6 +961,7 @@ class FinanceAgent:
     def execute(
         self,
         query: str,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
         image_base64: Optional[str] = None,
         image_url: Optional[str] = None,
         enable_local_rag: bool = True,
@@ -779,7 +998,7 @@ class FinanceAgent:
         if progress_callback:
             progress_callback("plan_ready", {"execution_plan": execution_plan})
 
-        execution_message = self._execution_message(query, execution_plan)
+        execution_message = self._execution_message(query, execution_plan, conversation_history=conversation_history)
         allowed_subagents = [
             step["executor_name"]
             for step in execution_plan.get("steps", [])
@@ -794,6 +1013,9 @@ class FinanceAgent:
         step_outputs: Dict[str, Dict[str, Any]] = {}
         started_steps: set[str] = set()
         pending_tool_calls: Dict[str, List[Dict[str, Any]]] = {}
+        namespace_step_bindings: Dict[str, str] = {}
+        awaiting_namespace_step_ids: List[str] = []
+        raw_runtime_events: List[Dict[str, Any]] = []
         step_sequence = 0
 
         for step in execution_plan.get("steps", []):
@@ -811,7 +1033,18 @@ class FinanceAgent:
                 "tool_results": [],
                 "visualization": None,
                 "activities": [],
+                "subagent_messages": [],
+                "chunks": [],
+                "subagent_session": {
+                    "session_id": f"session-{step['id']}",
+                    "step_id": step["id"],
+                    "executor_name": step["executor_name"],
+                    "status": "pending",
+                    "message_ids": [],
+                    "artifact_ids": [],
+                },
                 "raw_content": "",
+                "_subgraph_order": {},
             }
             pending_tool_calls[step["id"]] = []
 
@@ -823,6 +1056,11 @@ class FinanceAgent:
                 "status": "running",
                 "summary": step.get("goal"),
             }
+            session = step_outputs.get(step["id"], {}).get("subagent_session", {})
+            _log(
+                f"[step_started] step_id={step['id']} executor={step['executor_name']} "
+                f"session_id={session.get('session_id') or 'n/a'}"
+            )
             if progress_callback:
                 progress_callback(
                     "step_started",
@@ -833,8 +1071,122 @@ class FinanceAgent:
                         "goal": step["goal"],
                         "action_input": step.get("action_input"),
                         "parallel_group": step.get("parallel_group"),
+                        "session_id": session.get("session_id"),
                     },
                 )
+
+        def find_step_by_executor(executor_name: Optional[str]) -> Optional[Dict[str, Any]]:
+            if not executor_name:
+                return None
+            for planned_step in execution_plan.get("steps", []):
+                if planned_step.get("executor_name") == executor_name:
+                    return planned_step
+            return None
+
+        def find_step_by_id(step_id: Optional[str]) -> Optional[Dict[str, Any]]:
+            if not step_id:
+                return None
+            for planned_step in execution_plan.get("steps", []):
+                if planned_step.get("id") == step_id:
+                    return planned_step
+            return None
+
+        def bind_namespace_to_step(namespace_token: Optional[str], step: Optional[Dict[str, Any]], source: str) -> None:
+            if not namespace_token or not step:
+                return
+            namespace_step_bindings[namespace_token] = step["id"]
+            _log_header("STEP BINDING")
+            _log(
+                _json_preview(
+                    {
+                        "source": source,
+                        "namespace_token": namespace_token,
+                        "step_id": step["id"],
+                        "executor_name": step["executor_name"],
+                    }
+                )
+            )
+
+        def resolve_step_from_bindings(update_meta: Any) -> Optional[Dict[str, Any]]:
+            namespace_parts = self._extract_namespace_parts(update_meta)
+            for part in namespace_parts:
+                step_id = namespace_step_bindings.get(part)
+                resolved = find_step_by_id(step_id)
+                if resolved:
+                    return resolved
+            return None
+
+        def maybe_bind_awaiting_step(update_meta: Any) -> Optional[Dict[str, Any]]:
+            namespace_parts = self._extract_namespace_parts(update_meta)
+            namespaced_parts = [part for part in namespace_parts if ":" in part and part not in namespace_step_bindings]
+            if not namespaced_parts or not awaiting_namespace_step_ids:
+                return None
+            step_id = awaiting_namespace_step_ids.pop(0)
+            step = find_step_by_id(step_id)
+            if not step:
+                return None
+            bind_namespace_to_step(namespaced_parts[0], step, source="awaiting_namespace")
+            return step
+
+        def enqueue_awaiting_step(step_id: str) -> None:
+            if step_id in awaiting_namespace_step_ids:
+                return
+            awaiting_namespace_step_ids.append(step_id)
+            _log_header("AWAITING NAMESPACE")
+            _log(
+                _json_preview(
+                    {
+                        "step_id": step_id,
+                        "queue": list(awaiting_namespace_step_ids),
+                    }
+                )
+            )
+
+        def build_chunk(
+            *,
+            step: Optional[Dict[str, Any]],
+            node_name: str,
+            update_meta: Any,
+            model_name: Optional[str],
+            content: str,
+            tool_calls: List[Dict[str, Any]],
+            tool_result: Optional[Dict[str, Any]] = None,
+        ) -> Dict[str, Any]:
+            parsed_payload = self._extract_lenient_payload(content) if content else {}
+            todos = self._extract_updated_todos_from_text(content) if content else []
+            chunk_kind = "text"
+            if tool_calls:
+                chunk_kind = "tool_call"
+            elif tool_result:
+                chunk_kind = "tool_result"
+            elif parsed_payload:
+                chunk_kind = "json_payload"
+            chunk = {
+                "id": f"chunk_{len(raw_runtime_events) + 1}",
+                "sequence": len(raw_runtime_events) + 1,
+                "step_id": step["id"] if step else None,
+                "executor_name": step["executor_name"] if step else None,
+                "node_name": node_name,
+                "namespace": self._extract_namespace_parts(update_meta, node_name),
+                "model_name": model_name,
+                "kind": chunk_kind,
+                "content": content,
+                "tool_calls": [
+                    {
+                        "id": call.get("id") or call.get("tool_call_id") or call.get("call_id"),
+                        "name": call.get("name") or "unknown_tool",
+                        "args": call.get("args", {}),
+                    }
+                    for call in (tool_calls or [])
+                ],
+                "parsed_payload": parsed_payload or None,
+                "parsed_todos": todos,
+                "tool_result": tool_result,
+            }
+            raw_runtime_events.append(chunk)
+            if step:
+                step_outputs[step["id"]].setdefault("chunks", []).append(chunk)
+            return chunk
 
         def emit_unlocked_steps() -> None:
             for step in execution_plan.get("steps", []):
@@ -844,28 +1196,121 @@ class FinanceAgent:
                 if any(step_status.get(dep, {}).get("status") != "success" for dep in depends_on):
                     continue
                 emit_step_started(step)
-                emit_step_activity(
-                    step,
-                    {
-                        "kind": "progress",
-                        "label": "等待步骤输出",
-                        "status": "running",
-                        "detail": step.get("action_input"),
-                    },
-                )
 
         def emit_step_activity(step: Dict[str, Any], activity: Dict[str, Any]) -> None:
             activities = step_outputs[step["id"]].setdefault("activities", [])
-            activities.append(activity)
+            activity_id = activity.get("activity_id")
+            if activity_id:
+                existing_index = next(
+                    (index for index, item in enumerate(activities) if item.get("activity_id") == activity_id),
+                    -1,
+                )
+                if existing_index >= 0:
+                    merged = {
+                        **activities[existing_index],
+                        **activity,
+                    }
+                    merged["todos"] = self._merge_todo_snapshots(
+                        activities[existing_index].get("todos"),
+                        activity.get("todos"),
+                    )
+                    activities[existing_index] = merged
+                else:
+                    activity = dict(activity)
+                    activity["todos"] = self._merge_todo_snapshots([], activity.get("todos"))
+                    activities.append(activity)
+            else:
+                activities.append(activity)
             if progress_callback:
+                _log(
+                    f"[step_progress] step_id={step['id']} executor={step['executor_name']} "
+                    f"activity_id={activity.get('activity_id') or 'n/a'} kind={activity.get('kind') or 'unknown'} "
+                    f"status={activity.get('status') or 'unknown'}"
+                )
                 progress_callback(
                     "step_progress",
                     {
                         "step_id": step["id"],
                         "executor_name": step["executor_name"],
                         "activity": activity,
+                        "subagent_session": step_outputs[step["id"]].get("subagent_session"),
                     },
                 )
+
+        def subgraph_activity(step: Dict[str, Any], update_meta: Any, node_name: str) -> Dict[str, Any]:
+            step_output = step_outputs[step["id"]]
+            subgraph_order = step_output.setdefault("_subgraph_order", {})
+            subgraph_key = self._derive_subgraph_key(update_meta, node_name, step["executor_name"])
+            if subgraph_key not in subgraph_order:
+                subgraph_order[subgraph_key] = len(subgraph_order) + 1
+            label = "主执行流" if subgraph_key == "main" else f"子流程 {subgraph_order[subgraph_key]}"
+            return {
+                "activity_id": f"subgraph::{step['id']}::{subgraph_key}",
+                "kind": "subgraph",
+                "label": label,
+                "status": "running",
+                "detail": None,
+                "todos": [],
+            }
+
+        def finalize_step_activities(step_id: str) -> None:
+            activities = step_outputs[step_id].get("activities", [])
+            finalized: List[Dict[str, Any]] = []
+            for activity in activities:
+                if activity.get("status") in {"running", "in_progress", "pending", "noted"}:
+                    next_activity = dict(activity)
+                    next_activity["status"] = "completed"
+                    finalized.append(next_activity)
+                else:
+                    finalized.append(activity)
+            step_outputs[step_id]["activities"] = finalized
+
+        def append_subagent_message(
+            step: Dict[str, Any],
+            content: str,
+            *,
+            kind: str = "assistant",
+            activity_id: Optional[str] = None,
+            subgraph_label: Optional[str] = None,
+        ) -> Optional[Dict[str, Any]]:
+            cleaned = str(content or "").strip()
+            if not cleaned:
+                return None
+            messages = step_outputs[step["id"]].setdefault("subagent_messages", [])
+            session = step_outputs[step["id"]].setdefault("subagent_session", {})
+            sequence = len(messages) + 1
+            message_id = f"{session.get('session_id')}-msg-{sequence}"
+            if messages and messages[-1].get("content") == cleaned and messages[-1].get("kind") == kind:
+                return messages[-1]
+            message_payload = {
+                "id": message_id,
+                "session_id": session.get("session_id"),
+                "step_id": step["id"],
+                "actor": step["executor_name"],
+                "sequence": sequence,
+                "kind": kind,
+                "visibility": "internal",
+                "content": cleaned,
+                "activity_id": activity_id,
+                "subgraph_label": subgraph_label,
+            }
+            messages.append(message_payload)
+            session.setdefault("message_ids", []).append(message_id)
+            _log(
+                f"[subagent_message] step_id={step['id']} executor={step['executor_name']} "
+                f"kind={kind} activity_id={activity_id or 'n/a'} content={cleaned[:120]}"
+            )
+            if progress_callback:
+                progress_callback(
+                    "step_progress",
+                    {
+                        "step_id": step["id"],
+                        "executor_name": step["executor_name"],
+                        "subagent_message": message_payload,
+                        "subagent_session": session,
+                    },
+                )
+            return message_payload
 
         emit_unlocked_steps()
 
@@ -905,100 +1350,203 @@ class FinanceAgent:
                 }
                 stream_events.append(event)
 
-                matched_step = self._match_plan_step_from_update(execution_plan, update_meta, node_name)
+                matched_step = (
+                    resolve_step_from_bindings(update_meta)
+                    or maybe_bind_awaiting_step(update_meta)
+                    or self._match_plan_step_from_update(execution_plan, update_meta, node_name)
+                )
+                _log_header("RAW AGENT UPDATE")
+                _log(
+                    _json_preview(
+                        {
+                            "update_meta": update_meta,
+                            "node_name": node_name,
+                            "model_name": model_name,
+                            "tool_call_count": len(tool_calls),
+                            "content_preview": content[:400] if content else "",
+                        }
+                    )
+                )
+                _log_header("STEP MATCH")
+                _log(
+                    _json_preview(
+                        {
+                            "node_name": node_name,
+                            "update_meta": update_meta,
+                            "matched_step_id": matched_step["id"] if matched_step else None,
+                            "matched_executor_name": matched_step["executor_name"] if matched_step else None,
+                            "namespace_parts": self._extract_namespace_parts(update_meta, node_name),
+                            "binding_hit": bool(resolve_step_from_bindings(update_meta)),
+                        }
+                    )
+                )
 
                 if tool_calls:
-                    _log_header(f"{node_name} | tool_calls")
+                    _log_header("TOOL CALLS")
                     if matched_step:
                         emit_step_started(matched_step)
-                        emit_step_activity(
-                            matched_step,
-                            {
-                                "kind": "dispatch",
-                                "label": "开始执行计划步骤",
-                                "status": "running",
-                                "detail": matched_step.get("action_input"),
-                            },
-                        )
                     for call in tool_calls:
                         tool_name = call.get("name") or "unknown_tool"
                         args = call.get("args", {})
-                        _log(f"{tool_name}: {json.dumps(args, ensure_ascii=False)}")
+                        call_id = call.get("id") or call.get("tool_call_id") or call.get("call_id")
+                        log_tool(tool_name, _json_preview({"node_name": node_name, "call_id": call_id, "args": args}))
+                        if tool_name == "task":
+                            target_step = find_step_by_executor(args.get("subagent_type"))
+                            if target_step:
+                                enqueue_awaiting_step(target_step["id"])
+                                if call_id:
+                                    bind_namespace_to_step(f"tools:{call_id}", target_step, source="task_tool_call")
+                                matched_step = target_step
+                        chunk = build_chunk(
+                            step=matched_step,
+                            node_name=node_name,
+                            update_meta=update_meta,
+                            model_name=model_name,
+                            content=content,
+                            tool_calls=[call],
+                        )
                         if matched_step:
                             pending_tool_calls[matched_step["id"]].append(
                                 {
                                     "tool_name": tool_name,
+                                    "tool_call_id": call_id,
                                     "args": args,
                                 }
                             )
-                            sanitized = self._build_activity_from_tool_call(call)
-                            if sanitized:
-                                emit_step_activity(matched_step, sanitized)
+                            activity = subgraph_activity(matched_step, update_meta, node_name)
+                            sanitized = self._build_activity_from_tool_call(call) or {}
+                            merged_activity = {
+                                **activity,
+                                "status": "running",
+                                "detail": sanitized.get("detail") or activity.get("detail"),
+                            }
+                            if sanitized.get("todos"):
+                                merged_activity["todos"] = sanitized["todos"]
+                            emit_step_activity(matched_step, merged_activity)
+                            append_subagent_message(
+                                matched_step,
+                                sanitized.get("detail") or "已进入子流程执行。",
+                                kind="status",
+                                activity_id=merged_activity.get("activity_id"),
+                                subgraph_label=merged_activity.get("label"),
+                            )
+                            if progress_callback:
+                                progress_callback(
+                                    "step_progress",
+                                    {
+                                        "step_id": matched_step["id"],
+                                        "executor_name": matched_step["executor_name"],
+                                        "chunk": chunk,
+                                    },
+                                )
 
                 if content:
-                    _log_header(f"{node_name}" + (f" | model={model_name}" if model_name else ""))
-                    _log(content)
+                    _log_header("MODEL CONTENT")
+                    _log(
+                        _json_preview(
+                            {
+                                "node_name": node_name,
+                                "model_name": model_name,
+                                "content_preview": content[:800],
+                            }
+                        )
+                    )
                     step_sequence += 1
+                    content_chunk = build_chunk(
+                        step=matched_step,
+                        node_name=node_name,
+                        update_meta=update_meta,
+                        model_name=model_name,
+                        content=content,
+                        tool_calls=[],
+                    )
                     if matched_step and node_name != "tools":
                         emit_step_started(matched_step)
-                        if not step_outputs[matched_step["id"]].get("activities"):
-                            emit_step_activity(
-                                matched_step,
-                                {
-                                    "kind": "dispatch",
-                                    "label": "开始执行计划步骤",
-                                    "status": "running",
-                                    "detail": matched_step.get("action_input"),
-                                },
-                            )
                         step_output = self._parse_step_output(matched_step["executor_name"], content)
                         activities = list(step_outputs[matched_step["id"]].get("activities", []))
+                        existing_chunks = list(step_outputs[matched_step["id"]].get("chunks", []))
+                        subgraph_order = dict(step_outputs[matched_step["id"]].get("_subgraph_order", {}))
+                        current_subgraph = subgraph_activity(matched_step, update_meta, node_name)
                         todo_items = self._extract_todo_items(content)
                         updated_todos = self._extract_updated_todos_from_text(content)
+                        todos_for_subgraph = []
                         if updated_todos:
-                            todo_batch_activity = {
-                                "kind": "task_list",
-                                "label": "更新任务清单",
-                                "status": "running",
-                                "todos": updated_todos,
-                            }
-                            emit_step_activity(matched_step, todo_batch_activity)
-                            activities.append(todo_batch_activity)
+                            todos_for_subgraph = updated_todos
                         for item in todo_items[:6]:
-                            todo_activity = {
-                                "kind": "todo",
-                                "label": item,
-                                "status": "noted",
-                                "detail": None,
-                            }
-                            emit_step_activity(matched_step, todo_activity)
-                            activities.append(todo_activity)
+                            todos_for_subgraph.append({"content": item, "status": "in_progress"})
                         is_json_like = (
                             (content.startswith("{") and content.endswith("}"))
                             or (content.startswith("[") and content.endswith("]"))
                         )
+                        progress_detail = None
                         if not is_json_like:
                             progress_detail = content[:240]
-                            progress_activity = {
-                                "kind": "progress",
-                                "label": "阶段更新",
-                                "status": "running",
-                                "detail": progress_detail,
-                            }
-                            emit_step_activity(matched_step, progress_activity)
-                            activities.append(progress_activity)
+                        subgraph_update = {
+                            **current_subgraph,
+                            "detail": progress_detail or step_output.get("summary") or current_subgraph.get("detail"),
+                            "status": "completed" if is_json_like else "running",
+                        }
+                        if todos_for_subgraph:
+                            subgraph_update["todos"] = todos_for_subgraph
+                        emit_step_activity(matched_step, subgraph_update)
+                        append_subagent_message(
+                            matched_step,
+                            progress_detail or step_output.get("summary") or matched_step.get("goal") or "已更新执行状态。",
+                            kind="assistant",
+                            activity_id=subgraph_update.get("activity_id"),
+                            subgraph_label=subgraph_update.get("label"),
+                        )
+                        activities = list(step_outputs[matched_step["id"]].get("activities", []))
                         previous_tool_results = step_outputs[matched_step["id"]].get("tool_results", [])
+                        existing_messages = list(step_outputs[matched_step["id"]].get("subagent_messages", []))
+                        existing_session = dict(step_outputs[matched_step["id"]].get("subagent_session", {}))
                         step_outputs[matched_step["id"]] = step_output
                         step_outputs[matched_step["id"]]["activities"] = activities
+                        step_outputs[matched_step["id"]]["chunks"] = existing_chunks
                         step_outputs[matched_step["id"]]["tool_results"] = previous_tool_results
+                        step_outputs[matched_step["id"]]["subagent_messages"] = existing_messages
+                        step_outputs[matched_step["id"]]["subagent_session"] = existing_session
+                        step_outputs[matched_step["id"]]["_subgraph_order"] = subgraph_order
                         step_status[matched_step["id"]] = {
                             "status": "running",
                             "summary": step_output.get("summary") or matched_step.get("goal"),
                         }
+                        if progress_callback:
+                            progress_callback(
+                                "step_progress",
+                                {
+                                    "step_id": matched_step["id"],
+                                    "executor_name": matched_step["executor_name"],
+                                    "chunk": content_chunk,
+                                },
+                            )
                 if node_name == "tools" and matched_step:
                     parsed_tool_result = self._parse_tool_result_content(content)
                     pending_call = pending_tool_calls[matched_step["id"]].pop(0) if pending_tool_calls[matched_step["id"]] else {}
                     tool_name = pending_call.get("tool_name") or "unknown_tool"
+                    tool_call_id = pending_call.get("tool_call_id")
+                    if tool_call_id:
+                        bind_namespace_to_step(f"tools:{tool_call_id}", matched_step, source="tool_result")
+                    _log_header("TOOL RESULT")
+                    log_tool(
+                        tool_name,
+                        _json_preview(
+                            {
+                                "step_id": matched_step["id"],
+                                "executor_name": matched_step["executor_name"],
+                                "parsed_tool_result": parsed_tool_result,
+                            }
+                        ),
+                    )
+                    result_chunk = build_chunk(
+                        step=matched_step,
+                        node_name=node_name,
+                        update_meta=update_meta,
+                        model_name=model_name,
+                        content=content,
+                        tool_calls=[],
+                        tool_result=parsed_tool_result,
+                    )
                     step_outputs[matched_step["id"]].setdefault("tool_results", []).append(
                         {
                             "tool_name": tool_name,
@@ -1006,14 +1554,27 @@ class FinanceAgent:
                             "result": parsed_tool_result,
                         }
                     )
+                    append_subagent_message(
+                        matched_step,
+                        "已收到一批结构化结果，正在整理为当前步骤输出。",
+                        kind="status",
+                    )
                     if progress_callback:
                         progress_callback(
                             "reasoning",
                             {
                                 "id": f"reasoning-{step_sequence}",
-                                "stage": node_name,
+                                "stage": matched_step["executor_name"],
                                 "kind": "log",
                                 "content": content,
+                            },
+                        )
+                        progress_callback(
+                            "step_progress",
+                            {
+                                "step_id": matched_step["id"],
+                                "executor_name": matched_step["executor_name"],
+                                "chunk": result_chunk,
                             },
                         )
                 elif content:
@@ -1043,6 +1604,16 @@ class FinanceAgent:
                             "detail": parsed.get("reason") or "final synthesis completed",
                         }
                     ],
+                    "chunks": [],
+                    "subagent_messages": [],
+                    "subagent_session": {
+                        "session_id": f"session-{step['id']}",
+                        "step_id": step["id"],
+                        "executor_name": step["executor_name"],
+                        "status": "success",
+                        "message_ids": [],
+                        "artifact_ids": [],
+                    },
                     "raw_content": final_text,
                 }
         _log_header("PARSED WHITEBOX OUTPUT")
@@ -1064,6 +1635,7 @@ class FinanceAgent:
             else:
                 step_status[step_id]["status"] = "success"
                 step_status[step_id]["summary"] = step_output.get("summary") or step_status[step_id]["summary"]
+            finalize_step_activities(step_id)
             if step_status[step_id]["status"] == "success":
                 emit_unlocked_steps()
             if progress_callback:
@@ -1088,6 +1660,9 @@ class FinanceAgent:
                             "whitebox_trace": step_output.get("whitebox_trace", []),
                             "objective_data": step_output.get("objective_data"),
                             "activities": step_output.get("activities", []),
+                            "chunks": step_output.get("chunks", []),
+                            "subagent_messages": step_output.get("subagent_messages", []),
+                            "subagent_session": step_output.get("subagent_session"),
                             "tool_results": step_output.get("tool_results", []),
                             "artifacts": step_artifacts,
                             "evidence_cards": evidence_cards,
@@ -1103,6 +1678,7 @@ class FinanceAgent:
             "stream_events": stream_events,
             "step_status": step_status,
             "step_outputs": step_outputs,
+            "raw_runtime_events": raw_runtime_events,
         }
 
     def _normalize_rag_source(self, item: Dict[str, Any]) -> Dict[str, Any]:
@@ -1152,25 +1728,65 @@ class FinanceAgent:
             },
         }
 
-    def _build_evidence_cards(self, parsed: Dict[str, Any]) -> List[EvidenceCard]:
-        artifacts: List[RuntimeArtifact] = []
-        for index, item in enumerate(parsed.get("artifacts", []) or [], start=1):
-            if isinstance(item, dict):
-                artifacts.append(self._artifact_to_runtime(item, "final", "orchestrator", index))
-        if not artifacts:
-            objective_data = parsed.get("objective_data")
-            if isinstance(objective_data, dict) and objective_data:
-                artifacts.append(self._artifact_from_objective_data(objective_data, "final", "orchestrator"))
-            for index, item in enumerate(parsed.get("evidence", []) or [], start=1):
-                if isinstance(item, dict):
-                    artifacts.append(self._artifact_from_legacy_evidence(item, "final", "orchestrator", index))
-
+    def _build_evidence_cards(self, artifacts: List[RuntimeArtifact]) -> List[EvidenceCard]:
         cards: List[EvidenceCard] = []
         for index, artifact in enumerate(artifacts, start=1):
             card = self._runtime_artifact_to_evidence_card(artifact, fallback_index=index)
             if card is not None:
                 cards.append(card)
         return cards
+
+    def _build_subagent_sessions(
+        self,
+        execution_plan: Dict[str, Any],
+        step_status: Dict[str, Dict[str, Any]],
+        step_outputs: Dict[str, Dict[str, Any]],
+    ) -> List[SubagentSessionView]:
+        sessions: List[SubagentSessionView] = []
+        for step in execution_plan.get("steps", []):
+            step_output = step_outputs.get(step["id"], {})
+            session = dict(step_output.get("subagent_session") or {})
+            if not session:
+                continue
+            artifacts = self._normalize_step_artifacts(step["executor_name"], step_output, step["id"])
+            session["status"] = step_status.get(step["id"], {}).get("status", "pending")
+            session["artifact_ids"] = [artifact.artifact_id for artifact in artifacts]
+            session["message_ids"] = [item.get("id") for item in step_output.get("subagent_messages", []) if item.get("id")]
+            session["messages"] = [SubagentMessageView(**item) for item in step_output.get("subagent_messages", []) if isinstance(item, dict)]
+            _log(
+                f"[subagent_session] step_id={step['id']} executor={step['executor_name']} "
+                f"status={session['status']} messages={len(session['messages'])} artifacts={len(session['artifact_ids'])}"
+            )
+            sessions.append(SubagentSessionView(**session))
+        return sessions
+
+    def _build_message_memory(
+        self,
+        message_id: str,
+        run_id: str,
+        answer_markdown: str,
+        evidence_cards: List[EvidenceCard],
+    ) -> ConversationMemoryEntry:
+        references = [
+            EvidenceReference(
+                artifact_id=card.id,
+                reference_index=card.reference_index,
+                title=card.title,
+                summary=card.summary or card.snippet[:120],
+                evidence_type=card.evidence_type,
+            )
+            for card in evidence_cards[:8]
+        ]
+        summary = answer_markdown.strip().split("\n")[0][:240] if answer_markdown.strip() else ""
+        return ConversationMemoryEntry(
+            message_id=message_id,
+            role="assistant",
+            run_id=run_id,
+            content=answer_markdown,
+            summary=summary,
+            referenced_artifact_ids=[ref.artifact_id for ref in references],
+            evidence_references=references,
+        )
 
     def _build_runtime_steps(
         self,
@@ -1199,6 +1815,9 @@ class FinanceAgent:
                         "summary": step_output.get("summary"),
                         "raw_content": step_output.get("raw_content"),
                         "activities": step_output.get("activities", []),
+                        "chunks": step_output.get("chunks", []),
+                        "subagent_messages": step_output.get("subagent_messages", []),
+                        "subagent_session": step_output.get("subagent_session"),
                         "tool_results": step_output.get("tool_results", []),
                     },
                 )
@@ -1283,11 +1902,7 @@ class FinanceAgent:
             title = card.title or f"Evidence {index}"
             source_label = card.source_label or card.evidence_type
             locator = card.locator
-            locator_text = None
-            if locator.url:
-                locator_text = f"[{title}]({locator.url})"
-            else:
-                locator_text = title
+            locator_text = title
 
             extras: List[str] = [source_label] if source_label else []
             if card.published_at:
@@ -1297,7 +1912,9 @@ class FinanceAgent:
                 extras.append(f"{locator.file_name}{page_suffix}")
             if card.relevance:
                 extras.append(card.relevance)
-            lines.append(f"{index}. {locator_text}" + (f" | {' | '.join(extras)}" if extras else ""))
+            lines.append(
+                f"- [{index}] {locator_text}" + (f" | {' | '.join(extras)}" if extras else "")
+            )
         return "\n".join(lines)
 
     def _answer_with_references(self, answer_markdown: str, evidence_cards: List[EvidenceCard]) -> str:
@@ -1307,13 +1924,12 @@ class FinanceAgent:
 
         reference_block = self._reference_markdown(evidence_cards)
         has_reference_section = bool(re.search(r"(^|\n)#{1,6}\s*参考文献", answer))
-        has_inline_citations = bool(INLINE_CITATION_RE.search(answer))
+        has_inline_citations = bool(INLINE_CITATION_RE.search(answer)) or "[ref:" in answer
 
         preface = ""
         if not has_inline_citations:
-            last_index = len(evidence_cards)
-            citation_span = "[1]" if last_index == 1 else f"[1]-[{last_index}]"
-            preface = f"\n\n证据引用见参考文献 {citation_span}。"
+            artifact_refs = "".join(f"[{card.reference_index or index}]" for index, card in enumerate(evidence_cards[:4], start=1))
+            preface = f"\n\n证据引用见参考文献 {artifact_refs}。"
 
         if has_reference_section:
             return answer
@@ -1362,6 +1978,9 @@ class FinanceAgent:
                         "objective_data": step_output.get("objective_data"),
                         "visualization": step_output.get("visualization"),
                         "activities": step_output.get("activities", []),
+                        "chunks": step_output.get("chunks", []),
+                        "subagent_messages": step_output.get("subagent_messages", []),
+                        "subagent_session": step_output.get("subagent_session"),
                         "tool_results": step_output.get("tool_results", []),
                         "artifacts": step_artifacts,
                         "evidence_cards": evidence_cards,
@@ -1420,13 +2039,22 @@ class FinanceAgent:
         execution_plan = execution["plan"]
         parsed = execution["parsed"]
         stream_events = execution["stream_events"]
+        raw_runtime_events = execution.get("raw_runtime_events", [])
         step_status_map = execution["step_status"]
         step_outputs = execution["step_outputs"]
-        evidence_cards = self._build_evidence_cards(parsed)
-        evidence_reference_map = self._assign_reference_indices(evidence_cards)
-        answer_markdown = self._answer_with_references(parsed.get("final_answer_markdown", ""), evidence_cards)
         runtime_steps = self._build_runtime_steps(execution_plan, step_status_map, step_outputs)
         runtime_artifacts = self._build_runtime_artifacts(execution_plan, step_outputs)
+        evidence_cards = self._build_evidence_cards(runtime_artifacts)
+        evidence_reference_map = self._assign_reference_indices(evidence_cards)
+        answer_markdown = self._answer_with_references(parsed.get("final_answer_markdown", ""), evidence_cards)
+        subagent_sessions = self._build_subagent_sessions(execution_plan, step_status_map, step_outputs)
+        effective_message_id = message_id or str(uuid4())
+        message_memory = self._build_message_memory(
+            effective_message_id,
+            effective_message_id,
+            answer_markdown,
+            evidence_cards,
+        )
 
         blocks: List[ContentBlock] = [
             StatusIndicatorBlock(type="status_indicator", content="执行完成"),
@@ -1527,7 +2155,7 @@ class FinanceAgent:
             )
             whitebox = WhiteboxPayload(
                 runtime=RuntimePayload(
-                    run_id=message_id,
+                    run_id=effective_message_id,
                     status="completed",
                     execution_plan=ExecutionPlanView(
                         intent=execution_plan["intent"],
@@ -1537,9 +2165,11 @@ class FinanceAgent:
                         steps=[PlanStepView(**step) for step in execution_plan.get("steps", [])],
                     ),
                     steps=runtime_steps,
-                    events=self._build_runtime_events(message_id, execution_plan, step_status_map, step_outputs),
+                    events=self._build_runtime_events(effective_message_id, execution_plan, step_status_map, step_outputs),
                     reasoning=self._build_reasoning_entries(execution_plan, parsed, stream_events),
                     artifacts=runtime_artifacts,
+                    subagent_sessions=subagent_sessions,
+                    raw_runtime_events=raw_runtime_events,
                     layout_hints=layout_hints,
                 ),
                 artifacts=runtime_artifacts,
@@ -1565,11 +2195,12 @@ class FinanceAgent:
 
         return ChatResponse(
             request_id=request_id,
-            message_id=message_id or str(uuid4()),
+            message_id=effective_message_id,
             role="assistant",
             status="completed",
             answer_markdown=answer_markdown,
             content_blocks=blocks,
+            message_memory=message_memory,
             whitebox=whitebox,
         )
 
@@ -1577,6 +2208,7 @@ class FinanceAgent:
         self,
         query: str,
         request_id: Optional[str] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
         image_base64: Optional[str] = None,
         image_url: Optional[str] = None,
         enable_local_rag: bool = True,
@@ -1587,6 +2219,7 @@ class FinanceAgent:
     ) -> ChatResponse:
         execution = self.execute(
             query=query,
+            conversation_history=conversation_history,
             image_base64=image_base64,
             image_url=image_url,
             enable_local_rag=enable_local_rag,
@@ -1603,6 +2236,7 @@ class FinanceAgent:
         self,
         query: str,
         request_id: Optional[str] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
         image_base64: Optional[str] = None,
         image_url: Optional[str] = None,
         enable_local_rag: bool = True,
@@ -1638,16 +2272,39 @@ class FinanceAgent:
                         ],
                     },
                 )
-                execution = self.execute(
-                    query=query,
-                    image_base64=image_base64,
-                    image_url=image_url,
-                    enable_local_rag=enable_local_rag,
-                    enable_finance_data=enable_finance_data,
-                    enable_web_search=enable_web_search,
-                    enable_visualization=enable_visualization,
-                    progress_callback=progress_callback if thinking_mode else None,
-                )
+                execution = None
+                last_exc: Optional[Exception] = None
+                for attempt in range(1, 4):
+                    try:
+                        if attempt > 1:
+                            _log_header("STREAM RETRY")
+                            _log(
+                                _json_preview(
+                                    {
+                                        "attempt": attempt,
+                                        "reason": str(last_exc) if last_exc else "unknown",
+                                    }
+                                )
+                            )
+                        execution = self.execute(
+                            query=query,
+                            conversation_history=conversation_history,
+                            image_base64=image_base64,
+                            image_url=image_url,
+                            enable_local_rag=enable_local_rag,
+                            enable_finance_data=enable_finance_data,
+                            enable_web_search=enable_web_search,
+                            enable_visualization=enable_visualization,
+                            progress_callback=progress_callback if thinking_mode else None,
+                        )
+                        break
+                    except Exception as exc:  # pragma: no cover
+                        last_exc = exc
+                        if attempt >= 3 or not _is_transient_stream_error(exc):
+                            raise
+                        time.sleep(0.8 * attempt)
+                if execution is None:
+                    raise RuntimeError(str(last_exc) if last_exc else "stream execution failed")
                 response = self._build_response(
                     execution=execution,
                     message_id=message_id,
@@ -1656,6 +2313,7 @@ class FinanceAgent:
                 )
                 emit("completed", dump_model(response))
             except Exception as exc:  # pragma: no cover
+                _log_error(_json_preview({"message": "stream_contract_events failed", "error": str(exc)}))
                 emit("error", {"message_id": message_id, "error": str(exc)})
             finally:
                 loop.call_soon_threadsafe(queue.put_nowait, None)

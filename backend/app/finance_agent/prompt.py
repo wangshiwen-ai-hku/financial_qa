@@ -80,7 +80,9 @@ ORCHESTRATOR_INSTRUCTIONS = """你是金融问答后端的总编排器。
 - 如果本地未命中，再明确说明“本地未找到直接证据，以下结论主要基于联网搜索”。
 - `final_answer_markdown` 必须是面向用户的最终回答，优先简洁、可核查。
 - 在引用具体事实、日期、价格、事件归因时，尽量在句末附上证据编号，如 `[1]`、`[2]`。
-- `artifacts` 必须保留最终真正引用到的产物；证据、行情指标、图表都统一放在 `artifacts` 中。
+- 顶层编排器不负责重新生成证据内容，也不负责重写 subagent 的 artifacts。
+- 你只负责总结、引用和说明哪些既有 artifact 被使用。
+- `referenced_artifact_ids` 只填写你在最终回答中实际依赖的 artifact id。
 - `tool_trace` 记录执行轨迹；`final_answer_markdown` 负责用户可读答案。
 - 如果使用了网页证据，优先保留带 URL 的来源，避免无链接来源。
 
@@ -90,17 +92,7 @@ ORCHESTRATOR_INSTRUCTIONS = """你是金融问答后端的总编排器。
   "route": "finance_data_subagent | rag_search_subagent | web_search_subagent | image_analysis_tool | visualize_subagent | mixed",
   "reason": "为什么这样路由与综合",
   "tool_trace": ["step 1: ...", "step 2: ..."],
-  "artifacts": [
-    {{
-      "artifact_type": "evidence | metric | chart | table | image_analysis | text | other",
-      "subtype": "web_search | local_rag | finance_data | visualization | image_analysis | other",
-      "title": "产物标题",
-      "summary": "产物摘要",
-      "content": {{}},
-      "source": {{}},
-      "metadata": {{}}
-    }}
-  ],
+  "referenced_artifact_ids": ["step_1-tool-1", "step_2-artifact-1"],
   "final_answer_markdown": "最终回答，必要处带 [1][2] 这类引用"
 }}
 ```
@@ -127,12 +119,14 @@ RAG_SEARCH_INSTRUCTIONS = """你是 `rag-search-subagent`。
 - 你可以返回补充型 `artifacts`，但不要重复搬运整批原始 `sources`；重点输出 `summary`、`trace` 与必要的补充说明即可。
 - `trace` 必须按执行顺序写出 2 到 6 条短句，例如“step 1: call Local_RAG_Tool with original query”。
 - `summary` 必须是基于证据的简洁总结，不要写成长篇散文。
+- 所有返回必须是严格合法 JSON。
 
 ## 返回格式
 你必须只返回 JSON：
 ```json
 {{
   "agent_type": "local_rag",
+  "query_type": "asset_snapshot",
   "objective_data": null,
   "summary": "基于本地证据的回答",
   "artifacts": [
@@ -192,12 +186,14 @@ FINANCE_DATA_INSTRUCTIONS = """你是 `finance-data-subagent`。
 - `series` 统一格式为 `[{{ "date": "YYYY-MM-DD", "close": 123.45, "open": 122.0, "high": 124.0, "low": 121.5, "volume": 123456, "change_percent": "+1.23%" }}]`；至少包含 `date` 和 `close`。
 - finance-data 相关的结构化时间序列只能从 `finance-data-subagent` 传出，其他 subagent 不要生成 finance series。
 - `trace` 必须记录调用了哪个 finance tool，以及为什么停止继续扩展。
+- 所有返回必须是严格合法 JSON。数值字段绝对不能写成 `+12.89`、`+2.18` 这种形式；正数请写 `12.89`、`2.18`。百分比如果带正负号，请放在字符串字段里，例如 `"+0.57%"`。
 
 ## 返回格式
 你必须只返回 JSON：
 ```json
 {{
   "agent_type": "finance_data",
+  "query_type": "asset_snapshot | asset_trend | asset_causal",
   "objective_data": {{}},
   "summary": "仅基于金融数据的总结",
   "artifacts": [
@@ -255,12 +251,14 @@ WEB_SEARCH_INSTRUCTIONS = """你是 `web-search-subagent`。
 - 系统会自动保留 `Web_Search_Tool` 的原始 `sources` 并生成标准 evidence artifacts。
 - 你可以返回补充型 `artifacts`，但不要重复搬运整批网页结果；重点输出 `summary`、`trace` 与筛选依据。
 - `trace` 必须体现检索 query、结果筛选和最终保留依据。
+- 所有返回必须是严格合法 JSON。
 
 ## 返回格式
 你必须只返回 JSON：
 ```json
 {{
   "agent_type": "web_search",
+  "query_type": "asset_snapshot | asset_trend | asset_causal",
   "objective_data": null,
   "summary": "仅基于网页证据的说明",
   "artifacts": [

@@ -2,6 +2,51 @@ function toArray(value) {
   return Array.isArray(value) ? value : [];
 }
 
+export function normalizeChunks(chunks) {
+  return toArray(chunks).map((chunk, index) => ({
+    id: chunk.id || `chunk_${index}`,
+    sequence: chunk.sequence ?? index + 1,
+    step_id: chunk.step_id || chunk.stepId || null,
+    executor_name: chunk.executor_name || chunk.executorName || null,
+    node_name: chunk.node_name || chunk.nodeName || 'unknown',
+    namespace: toArray(chunk.namespace),
+    model_name: chunk.model_name || chunk.modelName || null,
+    kind: chunk.kind || 'text',
+    content: chunk.content || '',
+    tool_calls: toArray(chunk.tool_calls || chunk.toolCalls),
+    parsed_payload: chunk.parsed_payload || chunk.parsedPayload || null,
+    parsed_todos: toArray(chunk.parsed_todos || chunk.parsedTodos),
+    tool_result: chunk.tool_result || chunk.toolResult || null,
+  }));
+}
+
+export function normalizeSubagentMessages(messages) {
+  return toArray(messages).map((item, index) => ({
+    id: item.id || `subagent_message_${index}`,
+    session_id: item.session_id || item.sessionId || null,
+    step_id: item.step_id || item.stepId || null,
+    actor: item.actor || 'unknown',
+    sequence: item.sequence ?? index + 1,
+    kind: item.kind || 'assistant',
+    visibility: item.visibility || 'internal',
+    content: item.content || '',
+    activity_id: item.activity_id || item.activityId || null,
+    subgraph_label: item.subgraph_label || item.subgraphLabel || null,
+  }));
+}
+
+export function normalizeSubagentSessions(sessions) {
+  return toArray(sessions).map((session, index) => ({
+    session_id: session.session_id || session.sessionId || `session_${index}`,
+    step_id: session.step_id || session.stepId || null,
+    executor_name: session.executor_name || session.executorName || 'unknown',
+    status: session.status || 'pending',
+    message_ids: toArray(session.message_ids || session.messageIds),
+    artifact_ids: toArray(session.artifact_ids || session.artifactIds),
+    messages: normalizeSubagentMessages(session.messages),
+  }));
+}
+
 export function normalizeArtifacts(artifacts) {
   return toArray(artifacts).map((artifact, index) => ({
     artifact_id: artifact.artifact_id || artifact.artifactId || `artifact_${index}`,
@@ -51,6 +96,9 @@ export function normalizeExecutionTrace(trace) {
       ? {
           ...(step.raw_output || step.rawOutput),
           evidence_cards: normalizeEvidenceCards((step.raw_output || step.rawOutput)?.evidence_cards),
+          chunks: normalizeChunks((step.raw_output || step.rawOutput)?.chunks),
+          subagent_messages: normalizeSubagentMessages((step.raw_output || step.rawOutput)?.subagent_messages),
+          subagent_session: (step.raw_output || step.rawOutput)?.subagent_session || (step.raw_output || step.rawOutput)?.subagentSession || null,
         }
       : null,
   }));
@@ -114,6 +162,8 @@ export function normalizeWhiteboxPayload(whitebox) {
       executionPlan: normalizeExecutionPlan(runtime.execution_plan || runtime.executionPlan || whitebox.execution_plan || whitebox.executionPlan),
       steps: toArray(runtime.steps),
       events: toArray(runtime.events),
+      rawRuntimeEvents: normalizeChunks(runtime.raw_runtime_events || runtime.rawRuntimeEvents),
+      subagentSessions: normalizeSubagentSessions(runtime.subagent_sessions || runtime.subagentSessions),
       reasoning: normalizeReasoning(runtime.reasoning || whitebox.reasoning),
       artifacts,
       layoutHints: normalizeLayoutHints(runtime.layout_hints || runtime.layoutHints || whitebox.layout_hints || whitebox.layoutHints),

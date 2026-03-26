@@ -73,10 +73,11 @@ class NormalizedQueryPayload(BaseModel):
     reasoning: str = ""
 
 
-class FinanceSearchPayload(BaseModel):
-    """Structured payload returned by ``finance-search-subagent``."""
+class SubagentPayload(BaseModel):
+    """Structured payload returned by capability-scoped subagents."""
 
-    query_type: Literal["asset_snapshot", "asset_trend", "asset_causal"]
+    agent_type: Optional[str] = None
+    query_type: Optional[Literal["asset_snapshot", "asset_trend", "asset_causal"]] = None
     objective_data: Optional[Dict[str, Any]] = None
     summary: str = ""
     artifacts: List[ArtifactItem] = Field(default_factory=list)
@@ -102,7 +103,6 @@ class OrchestratorPayload(BaseModel):
     """Structured payload returned by the top-level orchestrator."""
 
     route: Literal[
-        "finance_search_subagent",
         "finance_data_subagent",
         "local_rag_tool",
         "rag_search_subagent",
@@ -113,9 +113,7 @@ class OrchestratorPayload(BaseModel):
     ]
     reason: str
     tool_trace: List[str] = Field(default_factory=list)
-    artifacts: List[ArtifactItem] = Field(default_factory=list)
-    objective_data: Optional[Dict[str, Any]] = None
-    evidence: List[EvidenceItem] = Field(default_factory=list)
+    referenced_artifact_ids: List[str] = Field(default_factory=list)
     image_analysis: Optional[str] = None
     visualization: Optional[Dict[str, Any]] = None
     final_answer_markdown: str
@@ -172,10 +170,8 @@ def _normalize_route(route: Any) -> str:
 
     normalized = raw.lower().replace("-", "_")
     route_aliases = {
-        "finance_search_subagent": "finance_search_subagent",
         "finance_data_subagent": "finance_data_subagent",
         "finance_data_agent": "finance_data_subagent",
-        "finance_search_agent": "finance_search_subagent",
         "local_rag_tool": "local_rag_tool",
         "rag_search_subagent": "rag_search_subagent",
         "rag_search_agent": "rag_search_subagent",
@@ -301,8 +297,8 @@ def _normalize_artifact_list(items: Any) -> List[Dict[str, Any]]:
     return normalized_items
 
 
-def parse_finance_search_payload(raw: str | Dict[str, Any]) -> FinanceSearchPayload:
-    """Parse a structured payload from subagent output."""
+def parse_subagent_payload(raw: str | Dict[str, Any]) -> SubagentPayload:
+    """Parse a structured payload from a capability-scoped subagent."""
 
     if isinstance(raw, dict):
         data = raw
@@ -310,6 +306,7 @@ def parse_finance_search_payload(raw: str | Dict[str, Any]) -> FinanceSearchPayl
         data = extract_json_object(raw)
         if data is None:
             data = {
+                "agent_type": None,
                 "query_type": "asset_snapshot",
                 "objective_data": None,
                 "evidence": [],
@@ -317,11 +314,18 @@ def parse_finance_search_payload(raw: str | Dict[str, Any]) -> FinanceSearchPayl
                 "uncertainty": "subagent_output_not_json",
                 "whitebox_trace": ["subagent returned unstructured text"],
             }
+    if not data.get("query_type"):
+        agent_type = str(data.get("agent_type") or "").strip().lower()
+        objective_data = data.get("objective_data") if isinstance(data.get("objective_data"), dict) else {}
+        if agent_type == "finance_data":
+            data["query_type"] = "asset_trend" if objective_data.get("period") or objective_data.get("trend") else "asset_snapshot"
+        else:
+            data["query_type"] = "asset_snapshot"
     data["evidence"] = _normalize_evidence_list(data.get("evidence"))
     data["artifacts"] = _normalize_artifact_list(data.get("artifacts"))
     if not data.get("trace") and isinstance(data.get("whitebox_trace"), list):
         data["trace"] = data.get("whitebox_trace")
-    return FinanceSearchPayload.model_validate(data)
+    return SubagentPayload.model_validate(data)
 
 
 def parse_execution_plan_payload(raw: str | Dict[str, Any]) -> ExecutionPlanPayload:
@@ -402,13 +406,10 @@ def parse_orchestrator_payload(raw: str | Dict[str, Any]) -> OrchestratorPayload
                 "route": "mixed",
                 "reason": "orchestrator_output_not_json",
                 "tool_trace": [],
-                "objective_data": None,
-                "evidence": [],
+                "referenced_artifact_ids": [],
                 "image_analysis": None,
                 "visualization": None,
                 "final_answer_markdown": raw.strip(),
             }
     data["route"] = _normalize_route(data.get("route"))
-    data["evidence"] = _normalize_evidence_list(data.get("evidence"))
-    data["artifacts"] = _normalize_artifact_list(data.get("artifacts"))
     return OrchestratorPayload.model_validate(data)

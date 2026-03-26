@@ -16,6 +16,7 @@ import {
   IconDatabase,
   IconGlobe,
 } from './Icons';
+import { normalizeChunks } from '../api/whiteboxNormalizer';
 import './WhiteboxPanel.css';
 
 function StatusIcon({ status }) {
@@ -75,21 +76,6 @@ function summarizeText(text = '', fallback = '') {
   return `${cleaned.slice(0, 140)}...`;
 }
 
-function parsePlanReasoning(reasoning) {
-  if (!reasoning || typeof reasoning !== 'string') return [];
-  // Split by pipe, but handle potential pipes inside quotes if any (though unlikely here)
-  const parts = reasoning.split('|').map(s => s.trim()).filter(Boolean);
-  return parts.map(part => {
-    const eqIdx = part.indexOf('=');
-    if (eqIdx !== -1) {
-      const key = part.slice(0, eqIdx).trim();
-      const value = part.slice(eqIdx + 1).trim();
-      return { key: key.charAt(0).toUpperCase() + key.slice(1), value };
-    }
-    return { key: null, value: part };
-  });
-}
-
 function evidenceConfig(type) {
   if (type === 'finance_data') {
     return { icon: IconTrending, color: 'var(--color-finance)', label: '金融数据' };
@@ -103,24 +89,10 @@ function evidenceConfig(type) {
   return { icon: IconFile, color: 'var(--color-accent)', label: '证据' };
 }
 
-function activityKindLabel(kind) {
-  if (kind === 'dispatch') return '执行查询';
-  if (kind === 'task_list') return '任务清单';
-  if (kind === 'todo') return '任务进展';
-  if (kind === 'progress') return '阶段更新';
-  return '执行活动';
-}
-
-function taskStatusLabel(status) {
-  if (status === 'completed') return '已完成';
-  if (status === 'in_progress' || status === 'running') return '进行中';
-  if (status === 'pending') return '待处理';
-  return status || '已记录';
-}
-
-function buildThoughtSteps(executionPlan, executionTrace, reasoning) {
+function buildThoughtSteps(runtime, executionPlan, executionTrace, reasoning) {
   const traceMap = new Map((executionTrace || []).map((item) => [item.stepId, item]));
   const reasoningMap = new Map();
+  const rawRuntimeEvents = normalizeChunks(runtime?.rawRuntimeEvents || []);
 
   (reasoning || []).forEach((item) => {
     if (!item?.stage || !item?.content || isJsonLike(item.content)) return;
@@ -149,7 +121,9 @@ function buildThoughtSteps(executionPlan, executionTrace, reasoning) {
     const stepLines = [...new Set([...reasoningLines, ...traceLines])];
     const rawOutput = trace?.rawOutput || {};
     const evidenceCards = rawOutput?.evidence_cards || [];
-    const activities = rawOutput?.activities || [];
+    const chunks = normalizeChunks(rawOutput?.chunks || []).length > 0
+      ? normalizeChunks(rawOutput?.chunks || [])
+      : rawRuntimeEvents.filter((chunk) => chunk.step_id === step.id);
 
     return {
       id: step.id,
@@ -161,7 +135,7 @@ function buildThoughtSteps(executionPlan, executionTrace, reasoning) {
       stepLines,
       dependsOn: step.depends_on || [],
       parallelGroup: step.parallel_group || null,
-      activities,
+      chunks,
       evidenceCards,
       objectiveData: rawOutput?.objective_data || null,
       visualization: rawOutput?.visualization || null,
@@ -174,10 +148,10 @@ export default function WhiteboxPanel({ whitebox, isProcessing }) {
   const [expanded, setExpanded] = useState(true);
   const [showPlan, setShowPlan] = useState(true);
 
-  const { executionPlan, executionTrace, reasoning } = whitebox;
+  const { runtime, executionPlan, executionTrace, reasoning } = whitebox;
   const thoughtSteps = useMemo(
-    () => buildThoughtSteps(executionPlan, executionTrace, reasoning),
-    [executionPlan, executionTrace, reasoning]
+    () => buildThoughtSteps(runtime, executionPlan, executionTrace, reasoning),
+    [runtime, executionPlan, executionTrace, reasoning]
   );
 
   const hasContent = executionPlan || thoughtSteps.length > 0;
@@ -217,26 +191,19 @@ export default function WhiteboxPanel({ whitebox, isProcessing }) {
               {showPlan && (
                 <div className="wb-section-body">
                   {executionPlan.reasoning && (
-                    <div className="plan-reasoning-grid">
-                      {parsePlanReasoning(executionPlan.reasoning).map((item, idx) => (
-                        <div key={idx} className={`plan-reasoning-card ${item.key ? 'has-key' : 'full-width'}`}>
-                          {item.key && <div className="plan-reasoning-label">{item.key}</div>}
-                          <div className="plan-reasoning-content">{item.value}</div>
-                        </div>
-                      ))}
-                    </div>
+                    <div className="plan-reasoning">{summarizeText(executionPlan.reasoning, '已生成执行计划。')}</div>
                   )}
                   {executionPlan.steps?.length > 0 && (
-                    <div className="plan-steps-modern">
+                    <div className="plan-steps">
                       {executionPlan.steps.map((step, i) => (
-                        <div key={step.id || i} className="plan-step-item">
-                          <div className="plan-step-main">
-                            <div className="plan-step-header">
-                              <span className="plan-step-tag" style={{ borderLeftColor: executorColor(step.executor_name) }}>
-                                {executorLabel(step.executor_name)}
-                              </span>
-                            </div>
-                            <div className="plan-step-desc">{humanizeGoal(step)}</div>
+                        <div key={step.id || i} className="plan-step">
+                          <span className="plan-step-num">{i + 1}</span>
+                          <div className="plan-step-info">
+                            <span className="plan-step-executor" style={{ color: executorColor(step.executor_name) }}>
+                              {executorLabel(step.executor_name)}
+                            </span>
+                            <span className="plan-step-goal">{humanizeGoal(step)}</span>
+
                           </div>
                         </div>
                       ))}
@@ -265,7 +232,7 @@ export default function WhiteboxPanel({ whitebox, isProcessing }) {
 }
 
 function ThoughtNode({ step, isLast }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(step.status === 'running' || step.status === 'failed');
   const color = executorColor(step.executorName);
   const statusLabel =
     step.status === 'running'
@@ -280,7 +247,7 @@ function ThoughtNode({ step, isLast }) {
 
   const hasEvidence = step.evidenceCards.length > 0;
   const hasVisualization = Boolean(step.visualization?.html_content);
-  const hasActivities = step.activities.length > 0;
+
 
   return (
     <div className="trace-node">
@@ -309,6 +276,8 @@ function ThoughtNode({ step, isLast }) {
 
         <p className="trace-summary">{step.detail}</p>
 
+
+
         {open && (
           <div className="trace-expanded">
             {step.stepLines.length > 0 && (
@@ -319,42 +288,6 @@ function ThoughtNode({ step, isLast }) {
                     <span>{line}</span>
                   </div>
                 ))}
-              </div>
-            )}
-
-            {hasActivities && (
-              <div className="trace-activity-board">
-                <div className="trace-evidence-header">
-                  <span>执行活动</span>
-                  <span className="trace-evidence-count">{step.activities.length}</span>
-                </div>
-                <div className="trace-activity-list">
-                  {step.activities.map((activity, index) => (
-                    <div key={`${activity.kind}_${index}`} className={`trace-activity-item ${activity.kind}`}>
-                      <div className="trace-activity-top">
-                        <span className="trace-activity-kind">{activityKindLabel(activity.kind)}</span>
-                        <span className={`trace-activity-status ${activity.status || 'noted'}`}>
-                          {taskStatusLabel(activity.status || 'noted')}
-                        </span>
-                      </div>
-                      <div className="trace-activity-label">{activity.label}</div>
-                      {Array.isArray(activity.todos) && activity.todos.length > 0 && (
-                        <div className="trace-todo-list">
-                          {activity.todos.map((todo, todoIndex) => (
-                            <div key={`${todo.content}_${todoIndex}`} className={`trace-todo-item ${todo.status || 'pending'}`}>
-                              <span className="trace-todo-dot" />
-                              <span className="trace-todo-content">{todo.content}</span>
-                              <span className={`trace-todo-status ${todo.status || 'pending'}`}>
-                                {taskStatusLabel(todo.status)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                      {activity.detail && <pre className="trace-activity-detail">{activity.detail}</pre>}
-                    </div>
-                  ))}
-                </div>
               </div>
             )}
 

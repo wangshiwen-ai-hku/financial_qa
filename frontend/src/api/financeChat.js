@@ -33,6 +33,7 @@ async function buildError(response) {
 export async function* streamChat({
   requestId,
   query,
+  conversationHistory = [],
   stream = true,
   thinkingMode = true,
   enableLocalRag = true,
@@ -46,6 +47,7 @@ export async function* streamChat({
   const body = {
     request_id: requestId,
     query,
+    conversation_history: conversationHistory,
     stream,
     thinking_mode: thinkingMode,
     enable_local_rag: enableLocalRag,
@@ -156,6 +158,7 @@ export async function chatOnce(params) {
     body: JSON.stringify({
       request_id: params.requestId,
       query: params.query,
+      conversation_history: params.conversationHistory ?? [],
       stream: false,
       thinking_mode: params.thinkingMode ?? true,
       enable_local_rag: params.enableLocalRag ?? true,
