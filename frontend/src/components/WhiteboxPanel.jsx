@@ -120,6 +120,7 @@ function buildThoughtSteps(runtime, executionPlan, executionTrace, reasoning) {
       .slice(0, 6);
     const stepLines = [...new Set([...reasoningLines, ...traceLines])];
     const rawOutput = trace?.rawOutput || {};
+    const liveThinking = summarizeText(rawOutput?.liveThinking, '');
     const evidenceCards = rawOutput?.evidence_cards || [];
     const chunks = normalizeChunks(rawOutput?.chunks || []).length > 0
       ? normalizeChunks(rawOutput?.chunks || [])
@@ -131,6 +132,7 @@ function buildThoughtSteps(runtime, executionPlan, executionTrace, reasoning) {
       executorName: name,
       title: executorLabel(name),
       detail: detailFromReasoning,
+      liveThinking,
       status: rawStatus,
       stepLines,
       dependsOn: step.depends_on || [],
@@ -275,6 +277,12 @@ function ThoughtNode({ step, isLast }) {
         </button>
 
         <p className="trace-summary">{step.detail}</p>
+        {step.liveThinking && step.status === 'running' && (
+          <div className="trace-live-thinking">
+            <span className="trace-live-dot" />
+            <span>{step.liveThinking}</span>
+          </div>
+        )}
 
 
 

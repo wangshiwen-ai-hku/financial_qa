@@ -88,7 +88,6 @@ finance_data_skill = {
             finance_get_period_change,
             finance_get_daily_price,
             finance_get_daily_bars,
-            finance_api_tool,
         ]
         if tool is not None
     ],

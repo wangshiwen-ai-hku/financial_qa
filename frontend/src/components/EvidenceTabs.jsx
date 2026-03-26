@@ -19,24 +19,41 @@ function formatMetric(value, suffix = '') {
   return `${value}${suffix}`;
 }
 
+function toNumericValue(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  const normalized = String(value).replace(/[%+,]/g, '').trim();
+  if (!normalized) return null;
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function extractFinanceRows(card) {
   const metadata = card.metadata || {};
   const rows = [];
+  const seenLabels = new Set();
+  const pushRow = (label, value) => {
+    if (value === null || value === undefined || value === '' || seenLabels.has(label)) return;
+    seenLabels.add(label);
+    rows.push({ label, value });
+  };
 
-  if (metadata.symbol) rows.push({ label: '代码', value: metadata.symbol });
-  if (metadata.period) rows.push({ label: '区间', value: metadata.period });
-  if (metadata.cumulative_change_percent) rows.push({ label: '累计涨跌', value: metadata.cumulative_change_percent });
-  if (metadata.price_range) rows.push({ label: '价格区间', value: metadata.price_range });
-  if (metadata.current_price ?? metadata.price) rows.push({ label: '现价', value: formatMetric(metadata.current_price ?? metadata.price, metadata.currency ? ` ${metadata.currency}` : '') });
-  if (metadata.daily_change_percent !== undefined) rows.push({ label: '日涨跌', value: formatMetric(metadata.daily_change_percent, '%') });
-  if (metadata.percent_change !== undefined) rows.push({ label: '涨跌幅', value: formatMetric(metadata.percent_change, '%') });
-  if (metadata['7d_change_percent'] !== undefined) rows.push({ label: '7天', value: formatMetric(metadata['7d_change_percent'], '%') });
-  if (metadata['30d_change_percent'] !== undefined) rows.push({ label: '30天', value: formatMetric(metadata['30d_change_percent'], '%') });
+  pushRow('代码', metadata.symbol);
+  pushRow('区间', metadata.period);
+  pushRow('累计涨跌', metadata.cumulative_change_percent);
+  pushRow('价格区间', metadata.price_range);
+  pushRow('现价', metadata.current_price ?? metadata.price ? formatMetric(metadata.current_price ?? metadata.price, metadata.currency ? ` ${metadata.currency}` : '') : null);
+  pushRow('日涨跌', metadata.daily_change_percent !== undefined ? formatMetric(metadata.daily_change_percent, '%') : null);
+  pushRow('涨跌幅', metadata.percent_change !== undefined ? formatMetric(metadata.percent_change, '%') : null);
+  pushRow('7天', metadata['7d_change_percent'] !== undefined ? formatMetric(metadata['7d_change_percent'], '%') : null);
+  pushRow('30天', metadata['30d_change_percent'] !== undefined ? formatMetric(metadata['30d_change_percent'], '%') : null);
   if (Array.isArray(metadata['30d_range']) && metadata['30d_range'].length === 2) {
-    rows.push({ label: '30天区间', value: `${metadata['30d_range'][0]} - ${metadata['30d_range'][1]}` });
+    pushRow('30天区间', `${metadata['30d_range'][0]} - ${metadata['30d_range'][1]}`);
   }
   if (metadata.start_date && metadata.end_date) {
-    rows.push({ label: '区间', value: `${metadata.start_date} → ${metadata.end_date}` });
+    pushRow('区间', `${metadata.start_date} → ${metadata.end_date}`);
   }
 
   if (rows.length > 0) return rows;
@@ -91,7 +108,9 @@ function extractFinanceSeries(card) {
         low: item.low,
         close: item.close,
         volume: item.volume,
+        change_amount: toNumericValue(item.change_amount),
         change_percent: item.change_percent,
+        change_percent_value: toNumericValue(item.change_percent),
       }))
       .filter((item) => Number.isFinite(item.value));
   }
@@ -119,7 +138,7 @@ function extractFinanceSeries(card) {
   return [];
 }
 
-export default function EvidenceTabs({ evidenceCards }) {
+export default function EvidenceTabs({ evidenceCards, messageId }) {
   // Group cards by evidence_type
   const groups = {};
   evidenceCards.forEach((card) => {
@@ -146,6 +165,9 @@ export default function EvidenceTabs({ evidenceCards }) {
 
   useEffect(() => {
     const handler = (event) => {
+      if (event.detail?.targetMessageId && event.detail.targetMessageId !== messageId) {
+        return;
+      }
       const referenceIndex = Number(event.detail?.referenceIndex);
       const artifactId = event.detail?.artifactId;
       const targetCard = artifactId
@@ -160,7 +182,7 @@ export default function EvidenceTabs({ evidenceCards }) {
     };
     window.addEventListener('open-evidence-ref', handler);
     return () => window.removeEventListener('open-evidence-ref', handler);
-  }, [evidenceCards]);
+  }, [evidenceCards, messageId]);
 
   if (availableTabs.length === 0) return null;
 
@@ -206,6 +228,7 @@ export default function EvidenceTabs({ evidenceCards }) {
               <FinanceEvidenceCard
                 key={card.id || i}
                 card={card}
+                messageId={messageId}
                 isFocused={focusedReference === card.reference_index}
               />
             )
@@ -213,6 +236,7 @@ export default function EvidenceTabs({ evidenceCards }) {
               <EvidenceCard
                 key={card.id || i}
                 card={card}
+                messageId={messageId}
                 isFocused={focusedReference === card.reference_index}
               />
             )
@@ -222,7 +246,7 @@ export default function EvidenceTabs({ evidenceCards }) {
   );
 }
 
-function EvidenceCard({ card, isFocused }) {
+function EvidenceCard({ card, isFocused, messageId }) {
   const [expanded, setExpanded] = useState(false);
   const typeConfig = {
     finance_data: { color: 'var(--color-finance)', bg: 'var(--color-finance-dim)', emoji: '📈' },
@@ -238,6 +262,8 @@ function EvidenceCard({ card, isFocused }) {
 
   return (
     <div
+      data-message-id={messageId}
+      data-reference-index={card.reference_index ?? undefined}
       data-artifact-id={card.id}
       id={card.reference_index ? `evidence-ref-${card.reference_index}` : (card.id ? `artifact-ref-${card.id}` : undefined)}
       className={`evidence-card ${isFocused ? 'focused' : ''}`}
@@ -296,12 +322,17 @@ function EvidenceCard({ card, isFocused }) {
   );
 }
 
-function FinanceEvidenceCard({ card, isFocused }) {
+function FinanceEvidenceCard({ card, isFocused, messageId }) {
   const [expanded, setExpanded] = useState(false);
   const [activePoint, setActivePoint] = useState(0);
   const rows = extractFinanceRows(card);
   const series = extractFinanceSeries(card);
   const snippet = String(card.snippet || '').trim();
+  const hasReadableSnippet = snippet
+    && !snippet.startsWith('{')
+    && !snippet.startsWith('[')
+    && !snippet.includes('"daily_bars"')
+    && !snippet.includes('"historical_prices"');
   const isOpen = expanded || isFocused;
   const sourceLabel = card.source_label || card.locator?.label || '行情来源';
   const linkLabel = card.locator?.url
@@ -316,6 +347,8 @@ function FinanceEvidenceCard({ card, isFocused }) {
 
   return (
     <div
+      data-message-id={messageId}
+      data-reference-index={card.reference_index ?? undefined}
       data-artifact-id={card.id}
       id={card.reference_index ? `evidence-ref-${card.reference_index}` : (card.id ? `artifact-ref-${card.id}` : undefined)}
       className={`evidence-card finance-card ${isFocused ? 'focused' : ''}`}
@@ -362,7 +395,7 @@ function FinanceEvidenceCard({ card, isFocused }) {
         />
       )}
 
-      {snippet && (
+      {hasReadableSnippet && (
         <div className="finance-snippet-panel">
           <div className="finance-snippet-header">数据说明</div>
           <pre>{isOpen ? snippet : snippet.slice(0, 180)}{snippet.length > 180 && !isOpen ? '...' : ''}</pre>
@@ -374,15 +407,11 @@ function FinanceEvidenceCard({ card, isFocused }) {
         </div>
       )}
 
-      <div className="ec-footer">
-        {card.locator?.url && (
-          <a className="ec-link" href={card.locator.url} target="_blank" rel="noopener noreferrer">
-            <IconLink size={11} />
-            <span>查看原始行情页面</span>
-          </a>
-        )}
-        {card.relevance && <span className="ec-relevance">{card.relevance}</span>}
-      </div>
+      {card.relevance && (
+        <div className="ec-footer">
+          <span className="ec-relevance">{card.relevance}</span>
+        </div>
+      )}
     </div>
   );
 }
@@ -396,25 +425,74 @@ function FinanceMiniChart({ series, activePoint, onSelectPoint }) {
   const minValue = Math.min(...values);
   const maxValue = Math.max(...values);
   const valueSpan = Math.max(maxValue - minValue, 1);
+  const changeValues = series
+    .map((point) => point.change_amount)
+    .filter((value) => typeof value === 'number' && Number.isFinite(value));
+  const hasChangeSeries = changeValues.length >= 2;
+  const minChange = hasChangeSeries ? Math.min(...changeValues) : 0;
+  const maxChange = hasChangeSeries ? Math.max(...changeValues) : 0;
+  const changeSpan = Math.max(maxChange - minChange, 1);
 
   const points = series.map((point, index) => {
     const x = paddingX + ((width - paddingX * 2) * index) / Math.max(series.length - 1, 1);
     const y = height - paddingY - ((point.value - minValue) / valueSpan) * (height - paddingY * 2);
-    return { ...point, x, y };
+    const changeY = typeof point.change_amount === 'number' && Number.isFinite(point.change_amount)
+      ? height - paddingY - ((point.change_amount - minChange) / changeSpan) * (height - paddingY * 2)
+      : null;
+    return { ...point, x, y, changeY };
   });
   const path = points.map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x} ${point.y}`).join(' ');
+  const changePath = hasChangeSeries
+    ? points
+      .filter((point) => typeof point.changeY === 'number')
+      .map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x} ${point.changeY}`)
+      .join(' ')
+    : '';
   const selected = points[Math.min(activePoint, points.length - 1)];
+  const selectedChangeTone = (selected.change_amount ?? 0) >= 0 ? 'up' : 'down';
 
   return (
     <div className="finance-chart-panel">
       <div className="finance-chart-header">
-        <span className="finance-snippet-header">价格走势</span>
-        <span className="finance-chart-value">{selected.label} · {selected.value}</span>
+        <div className="finance-chart-heading">
+          <span className="finance-snippet-header">价格走势</span>
+          {hasChangeSeries && (
+            <span className="finance-chart-legend">
+              <span className="finance-chart-legend-item">
+                <span className="finance-chart-legend-swatch price" />
+                收盘价
+              </span>
+              <span className="finance-chart-legend-item">
+                <span className="finance-chart-legend-swatch change" />
+                日变化
+              </span>
+            </span>
+          )}
+        </div>
+        <span className="finance-chart-value">
+          {selected.label} · {selected.value}
+          {typeof selected.change_amount === 'number' && (
+            <span className={`finance-chart-change ${selectedChangeTone}`}>
+              {' '}· {selected.change_amount > 0 ? '+' : ''}{selected.change_amount}
+            </span>
+          )}
+        </span>
       </div>
       <svg viewBox={`0 0 ${width} ${height}`} className="finance-chart-svg" role="img" aria-label="finance chart">
         <path d={path} className="finance-chart-line" />
+        {hasChangeSeries && changePath && <path d={changePath} className="finance-chart-line secondary" />}
         {points.map((point, index) => (
           <g key={`${point.label}_${index}`}>
+            {hasChangeSeries && typeof point.changeY === 'number' && (
+              <circle
+                cx={point.x}
+                cy={point.changeY}
+                r={index === activePoint ? 4 : 2.5}
+                className={`finance-chart-dot secondary ${index === activePoint ? 'active' : ''}`}
+                onClick={() => onSelectPoint(index)}
+                onMouseEnter={() => onSelectPoint(index)}
+              />
+            )}
             <circle
               cx={point.x}
               cy={point.y}
@@ -429,6 +507,11 @@ function FinanceMiniChart({ series, activePoint, onSelectPoint }) {
       <div className="finance-chart-tooltip-grid">
         <span className="finance-tooltip-pill">{selected.label}</span>
         <span className="finance-tooltip-pill">收盘 {selected.close ?? selected.value}</span>
+        {selected.change_amount !== undefined && selected.change_amount !== null && (
+          <span className={`finance-tooltip-pill ${selectedChangeTone}`}>
+            日涨跌 {selected.change_amount > 0 ? '+' : ''}{selected.change_amount}
+          </span>
+        )}
         {selected.change_percent !== undefined && selected.change_percent !== null && <span className="finance-tooltip-pill">日变化 {selected.change_percent}</span>}
         {selected.open !== undefined && selected.open !== null && <span className="finance-tooltip-pill">开盘 {selected.open}</span>}
         {selected.high !== undefined && selected.high !== null && <span className="finance-tooltip-pill">最高 {selected.high}</span>}

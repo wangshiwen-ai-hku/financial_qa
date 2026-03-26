@@ -14,7 +14,7 @@ function linkifyCitations(markdown = '') {
     .replace(/(?<!\])\[(\d+)\](?!\()/g, '[\\[$1\\]](#evidence-ref-$1)');
 }
 
-function CitationLink({ href, children, ...props }) {
+function CitationLink({ href, children, targetMessageId, ...props }) {
   if (href?.startsWith('#artifact-ref-')) {
     return (
       <a
@@ -23,9 +23,12 @@ function CitationLink({ href, children, ...props }) {
         onClick={(event) => {
           event.preventDefault();
           const artifactId = href.replace('#artifact-ref-', '');
-          window.dispatchEvent(new CustomEvent('open-evidence-ref', { detail: { artifactId } }));
+          window.dispatchEvent(new CustomEvent('open-evidence-ref', { detail: { artifactId, targetMessageId } }));
           requestAnimationFrame(() => {
-            const target = document.querySelector(`[data-artifact-id="${artifactId}"]`);
+            const scopedSelector = targetMessageId
+              ? `[data-message-id="${targetMessageId}"][data-artifact-id="${artifactId}"]`
+              : `[data-artifact-id="${artifactId}"]`;
+            const target = document.querySelector(scopedSelector);
             target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
           });
         }}
@@ -42,9 +45,12 @@ function CitationLink({ href, children, ...props }) {
         onClick={(event) => {
           event.preventDefault();
           const referenceIndex = Number(href.replace('#evidence-ref-', ''));
-          window.dispatchEvent(new CustomEvent('open-evidence-ref', { detail: { referenceIndex } }));
+          window.dispatchEvent(new CustomEvent('open-evidence-ref', { detail: { referenceIndex, targetMessageId } }));
           requestAnimationFrame(() => {
-            const target = document.getElementById(`evidence-ref-${referenceIndex}`);
+            const scopedSelector = targetMessageId
+              ? `[data-message-id="${targetMessageId}"][data-reference-index="${referenceIndex}"]`
+              : `#evidence-ref-${referenceIndex}`;
+            const target = document.querySelector(scopedSelector);
             target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
           });
         }}
@@ -108,7 +114,7 @@ export default function MessageBubble({ message }) {
 
         {/* Evidence Cards */}
         {hasEvidence && (
-          <EvidenceTabs evidenceCards={whitebox.evidenceCards} />
+          <EvidenceTabs evidenceCards={whitebox.evidenceCards} messageId={message.id} />
         )}
 
         {/* Visualization */}
@@ -137,7 +143,7 @@ export default function MessageBubble({ message }) {
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
                 components={{
-                  a: CitationLink,
+                  a: (props) => <CitationLink {...props} targetMessageId={message.id} />,
                 }}
               >
                 {renderedAnswerMarkdown}

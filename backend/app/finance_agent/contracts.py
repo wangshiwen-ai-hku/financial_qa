@@ -20,6 +20,7 @@ JSON_BLOCK_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
 class EvidenceItem(BaseModel):
     title: str
     snippet: str
+    cite_key: Optional[str] = None
     url: Optional[str] = None
     source: Literal["finance_api", "web_search", "local_rag", "image_analysis", "subagent"] | str
     published_at: Optional[str] = None
@@ -27,6 +28,7 @@ class EvidenceItem(BaseModel):
 
 
 class ArtifactItem(BaseModel):
+    cite_key: Optional[str] = None
     artifact_type: Literal["evidence", "metric", "chart", "table", "image_analysis", "text", "other"] | str
     subtype: Optional[str] = None
     title: str
@@ -246,6 +248,7 @@ def _normalize_evidence_item(item: Any) -> Optional[Dict[str, Any]]:
     normalized = {
         "title": str(title),
         "snippet": str(snippet),
+        "cite_key": str(item.get("cite_key")) if isinstance(item.get("cite_key"), str) and item.get("cite_key") else None,
         "url": str(url) if isinstance(url, str) and url else None,
         "source": source,
         "published_at": str(published_at) if isinstance(published_at, str) and published_at else None,
@@ -276,6 +279,7 @@ def _normalize_artifact_item(item: Any) -> Optional[Dict[str, Any]]:
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
     subtype = item.get("subtype")
     return {
+        "cite_key": str(item.get("cite_key")) if isinstance(item.get("cite_key"), str) and item.get("cite_key") else None,
         "artifact_type": artifact_type,
         "subtype": str(subtype) if isinstance(subtype, str) and subtype else None,
         "title": title,

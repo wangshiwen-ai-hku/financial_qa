@@ -124,6 +124,7 @@ class EvidenceLocator(BaseModel):
 
 class EvidenceCard(BaseModel):
     id: str
+    cite_key: Optional[str] = None
     reference_index: Optional[int] = None
     evidence_type: Literal["local_rag", "web_search", "finance_data", "image_analysis", "subagent"]
     title: str
@@ -139,6 +140,7 @@ class EvidenceCard(BaseModel):
 
 class RuntimeArtifact(BaseModel):
     artifact_id: str
+    cite_key: Optional[str] = None
     artifact_type: Literal["evidence", "metric", "chart", "table", "image_analysis", "text", "other"]
     subtype: Optional[str] = None
     title: str
@@ -153,6 +155,7 @@ class RuntimeArtifact(BaseModel):
 
 class EvidenceReference(BaseModel):
     artifact_id: str
+    cite_key: Optional[str] = None
     reference_index: Optional[int] = None
     title: str
     summary: Optional[str] = None

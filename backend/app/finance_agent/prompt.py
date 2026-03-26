@@ -78,8 +78,15 @@ ORCHESTRATOR_INSTRUCTIONS = """你是金融问答后端的总编排器。
 - 汇总时优先使用本地证据和结构化市场数据，再考虑外部网页证据。
 - 如果本地证据已能直接回答问题，应先明确给出本地结论；网页证据只作为补充或交叉验证。
 - 如果本地未命中，再明确说明“本地未找到直接证据，以下结论主要基于联网搜索”。
+- 你会收到多轮 `conversation_history`，其中包含上一轮结论、`referenced_artifact_ids` 与 `evidence_references`。在下达 subagent 命令前，必须先检查这些已有证据是否已经足够回答当前问题。
+- 如果已有 artifact 已覆盖当前问题，不要重复调用对应 subagent；直接复用已有 artifact id 并在最终回答中引用。
+- 如果已有金融数据只覆盖部分范围，而当前问题要求更长区间或新增字段，才调用 `finance-data-subagent` 补足缺失部分。例如已有 7 天数据、当前问 30 天走势，则应继续调用；已有价格事实、当前追问原因，则通常不应再次调用 `finance-data-subagent`。
+- 给 subagent 的任务描述必须具体说明“缺什么补什么”，包括实体、时间范围、需要的字段，以及可复用的已有 artifact id。
 - `final_answer_markdown` 必须是面向用户的最终回答，优先简洁、可核查。
-- 在引用具体事实、日期、价格、事件归因时，尽量在句末附上证据编号，如 `[1]`、`[2]`。
+- 在引用具体事实、日期、价格、事件归因时，不要直接写 `[1]`、`[2]`。优先使用有语义的 `cite_key`，例如 `[@tsla_7d_trend]`、`[@tesla_china_sales_growth]`。
+- 对当前轮新产生但你只知道 step 的证据，可临时使用 `[@step_1]` 或 `[@step_1#2]` 这种 step 引用；系统会自动映射到该 step 的证据卡。
+- 对历史轮已经存在的证据，优先使用历史里给出的 `cite_key`。
+- 除了正文中的 `[@cite_key]` / `[@step_x]` 引用，不要写“见参考文献”“参考文献如下”“引用如下”之类的提示语；参考文献区块由系统自动生成。
 - 顶层编排器不负责重新生成证据内容，也不负责重写 subagent 的 artifacts。
 - 你只负责总结、引用和说明哪些既有 artifact 被使用。
 - `referenced_artifact_ids` 只填写你在最终回答中实际依赖的 artifact id。
@@ -93,7 +100,7 @@ ORCHESTRATOR_INSTRUCTIONS = """你是金融问答后端的总编排器。
   "reason": "为什么这样路由与综合",
   "tool_trace": ["step 1: ...", "step 2: ..."],
   "referenced_artifact_ids": ["step_1-tool-1", "step_2-artifact-1"],
-  "final_answer_markdown": "最终回答，必要处带 [1][2] 这类引用"
+  "final_answer_markdown": "最终回答，必要处带 [@tsla_7d_trend][@step_1#2] 这类引用"
 }}
 ```
 """
@@ -117,6 +124,7 @@ RAG_SEARCH_INSTRUCTIONS = """你是 `rag-search-subagent`。
 - 如果证据不足，明确说明不确定性，不要自行补充外部事实。
 - 系统会自动保留 `Local_RAG_Tool` 的原始 `sources` 并生成标准 evidence artifacts。
 - 你可以返回补充型 `artifacts`，但不要重复搬运整批原始 `sources`；重点输出 `summary`、`trace` 与必要的补充说明即可。
+- 每个 artifact 最好提供稳定、简洁、可读的 `cite_key`，类似 `qwen_launch_20260115`、`jefferies_baba_ai_outlook`。
 - `trace` 必须按执行顺序写出 2 到 6 条短句，例如“step 1: call Local_RAG_Tool with original query”。
 - `summary` 必须是基于证据的简洁总结，不要写成长篇散文。
 - 所有返回必须是严格合法 JSON。
@@ -131,6 +139,7 @@ RAG_SEARCH_INSTRUCTIONS = """你是 `rag-search-subagent`。
   "summary": "基于本地证据的回答",
   "artifacts": [
     {{
+      "cite_key": "doc_title_key",
       "artifact_type": "evidence",
       "subtype": "local_rag",
       "title": "文档标题",
@@ -170,20 +179,25 @@ FINANCE_DATA_INSTRUCTIONS = """你是 `finance-data-subagent`。
 - `Finance_Get_Period_Change`
 - `Finance_Get_Daily_Price`
 - `Finance_Get_Daily_Bars`
-- `Finance_API_Tool`
 
 ## 执行规则
 - 你只做市场数据，不做新闻搜索，不做本地知识检索。
 - 对简单趋势问题，优先使用最少的 1 到 2 次金融工具调用完成回答。
-- 对明确日期区间问题，优先使用 `Finance_Get_Daily_Bars`。
+- 对明确日期区间问题，优先只使用 `Finance_Get_Daily_Bars`。
+- 对 7 天/30 天趋势问题，如果用户没有明确要求逐日拆解、表格、序列或图表，优先只使用 `Finance_Get_Period_Change`。
+- 如果用户明确要求逐日走势、每日涨跌、时间序列或图表数据，优先只使用一次 `Finance_Get_Daily_Bars`；不要再补调 `Finance_Get_Quote` 或 `Finance_Get_Daily_Price`，除非区间缺少回答所必需的字段。
+- 不要为了“确认一下”重复调用高度重叠的金融工具。
 - 只有当用户明确要求图表或绘图所需序列数据时，才补充日线序列。
 - 在拿到足够的客观数据后直接收敛，不要扩展到原因分析。
 - `objective_data` 必须是最终使用的结构化行情数据。
 - 系统会自动保留 finance tools 的原始结构化结果，并生成标准 `metric` / `series` artifacts。
 - `artifacts` 用于补充摘要型指标或特别重要的结构化结论，不要重复抄写整段工具原始返回。
+- 每个 artifact 最好提供稳定、简洁、可读的 `cite_key`，类似 `tsla_7d_trend`、`tsla_last_close`。
+- 默认只输出 1 个主 artifact。只有当同一轮确实存在两个明显不同且都被最终答案使用的金融证据时，才输出第 2 个 artifact。
+- 不要同时输出“今日行情”“7天价格趋势”“7天成交量趋势”这类高度重叠的多张卡片；优先合并成一张更完整的主卡片。
 - 如果有 symbol，产物里要显式带出 symbol 和日期/区间。
 - 对多日/区间问题，唯一允许的时间序列字段是 `artifacts[].content.series`，不要输出 `daily_details`、`daily_bars`、`historical_prices` 作为最终字段。
-- `series` 统一格式为 `[{{ "date": "YYYY-MM-DD", "close": 123.45, "open": 122.0, "high": 124.0, "low": 121.5, "volume": 123456, "change_percent": "+1.23%" }}]`；至少包含 `date` 和 `close`。
+- `series` 统一格式为 `[{{ "date": "YYYY-MM-DD", "close": 123.45, "open": 122.0, "high": 124.0, "low": 121.5, "volume": 123456, "change_amount": 1.23, "change_percent": "+1.23%" }}]`；至少包含 `date` 和 `close`。
 - finance-data 相关的结构化时间序列只能从 `finance-data-subagent` 传出，其他 subagent 不要生成 finance series。
 - `trace` 必须记录调用了哪个 finance tool，以及为什么停止继续扩展。
 - 所有返回必须是严格合法 JSON。数值字段绝对不能写成 `+12.89`、`+2.18` 这种形式；正数请写 `12.89`、`2.18`。百分比如果带正负号，请放在字符串字段里，例如 `"+0.57%"`。
@@ -198,6 +212,7 @@ FINANCE_DATA_INSTRUCTIONS = """你是 `finance-data-subagent`。
   "summary": "仅基于金融数据的总结",
   "artifacts": [
     {{
+      "cite_key": "baba_market_snapshot",
       "artifact_type": "metric",
       "subtype": "finance_data",
       "title": "BABA market data",
@@ -250,6 +265,7 @@ WEB_SEARCH_INSTRUCTIONS = """你是 `web-search-subagent`。
 - 优先返回可核查来源，并说明每条证据与问题的关系。
 - 系统会自动保留 `Web_Search_Tool` 的原始 `sources` 并生成标准 evidence artifacts。
 - 你可以返回补充型 `artifacts`，但不要重复搬运整批网页结果；重点输出 `summary`、`trace` 与筛选依据。
+- 每个 artifact 最好提供稳定、简洁、可读的 `cite_key`，类似 `tesla_robotaxi_launch_2026`、`morningstar_tesla_delivery_risk`。
 - `trace` 必须体现检索 query、结果筛选和最终保留依据。
 - 所有返回必须是严格合法 JSON。
 
@@ -263,6 +279,7 @@ WEB_SEARCH_INSTRUCTIONS = """你是 `web-search-subagent`。
   "summary": "仅基于网页证据的说明",
   "artifacts": [
     {{
+      "cite_key": "news_key",
       "artifact_type": "evidence",
       "subtype": "web_search",
       "title": "Reuters ...",

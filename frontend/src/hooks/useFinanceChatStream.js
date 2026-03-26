@@ -81,6 +81,7 @@ function buildConversationHistory(messages) {
       referenced_artifact_ids: (message.whitebox?.evidenceCards || []).map((card) => card.id),
       evidence_references: (message.whitebox?.evidenceCards || []).slice(0, 8).map((card) => ({
         artifact_id: card.id,
+        cite_key: card.cite_key || null,
         reference_index: card.reference_index,
         title: card.title,
         summary: card.summary || card.snippet,
@@ -126,6 +127,20 @@ function appendChunkToTrace(trace, stepId, chunk) {
       rawOutput: {
         ...(item.rawOutput || {}),
         chunks: [...existingChunks, normalizedChunk],
+      },
+    };
+  });
+}
+
+function applyStepProgressSummary(trace, stepId, summary) {
+  if (!summary) return trace;
+  return trace.map((item) => {
+    if (item.stepId !== stepId) return item;
+    return {
+      ...item,
+      rawOutput: {
+        ...(item.rawOutput || {}),
+        liveThinking: summary,
       },
     };
   });
@@ -359,9 +374,13 @@ export function useFinanceChatStream() {
               debugWhitebox('step_progress.summary', {
                 step_id: data.step_id,
                 executor_name: data.executor_name,
+                summary: data.summary,
                 activity: data.activity,
               });
               let updatedTrace = next.whitebox.executionTrace;
+              if (data.summary) {
+                updatedTrace = applyStepProgressSummary(updatedTrace, data.step_id, data.summary);
+              }
               if (data.chunk) {
                 updatedTrace = appendChunkToTrace(updatedTrace, data.step_id, data.chunk);
               }
@@ -402,6 +421,9 @@ export function useFinanceChatStream() {
                   chunks: [],
                 },
               }])[0];
+              if (completedTrace?.rawOutput?.liveThinking) {
+                delete completedTrace.rawOutput.liveThinking;
+              }
               const updatedTrace = upsertTraceStep(next.whitebox.executionTrace, completedTrace);
 
               let newEvidence = [...next.whitebox.evidenceCards];

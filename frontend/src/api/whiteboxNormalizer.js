@@ -50,6 +50,7 @@ export function normalizeSubagentSessions(sessions) {
 export function normalizeArtifacts(artifacts) {
   return toArray(artifacts).map((artifact, index) => ({
     artifact_id: artifact.artifact_id || artifact.artifactId || `artifact_${index}`,
+    cite_key: artifact.cite_key || artifact.citeKey || null,
     artifact_type: artifact.artifact_type || artifact.artifactType || 'other',
     subtype: artifact.subtype || null,
     title: artifact.title || 'Untitled artifact',
@@ -116,6 +117,7 @@ export function normalizeReasoning(reasoning) {
 export function normalizeEvidenceCards(cards) {
   return toArray(cards).map((card, index) => ({
     id: card.id || `ev_${index}`,
+    cite_key: card.cite_key || card.citeKey || null,
     reference_index: card.reference_index || card.referenceIndex || index + 1,
     evidence_type: card.evidence_type || 'other',
     title: card.title || 'Untitled evidence',

@@ -240,15 +240,6 @@ curl -X POST http://localhost:8000/api/chat \
   }'
 ```
 
-## 现阶段取舍
-
-当前版本有几个明确取舍：
-
-- 顶层编排器保留智能 normalize，但把执行边界做成 deterministic gate
-- 不让一个大而全的 finance research agent 同时负责行情、新闻、RAG
-- 优先保证能力边界清晰、开关可控、local-first 可执行
-- 前端功能开关 UI 还没接入，但后端协议和服务层已经准备好了
-
 ## 开发守则
 
 - 任何结论必须能回溯到 `objective_data` 或 `rag_evidence`
@@ -256,3 +247,14 @@ curl -X POST http://localhost:8000/api/chat \
 - 未开启的能力绝不允许被 planner 选中
 - simple query 不应被扩展成长链路
 - 技术上优先做“normalize 负责理解，gate 负责约束，worker 负责执行”
+
+
+## 未来
+Backend 
+- [ ] 【high】优化sub agent工具调用的行为（prompt/skill），提升速度
+- [ ] 【high】优化上下文和记忆，针对长上下文进行优化
+- [ ] 【med】RAG引入update逻辑，新增知识库不需要删除原数据库
+- [ ] 【med】完善智能可视化（目前使用固定脚本渲染）
+Web
+- [ ] 流式输出模式，子pannel和主pannel进行更多的流式输出结构
+- [ ] 历史管理/对话管理

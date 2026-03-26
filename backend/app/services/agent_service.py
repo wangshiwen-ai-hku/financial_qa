@@ -114,7 +114,14 @@ def _safe_content_text(message: Any) -> str:
     return str(content)
 
 
+def _slugify_cite_key(value: str) -> str:
+    normalized = re.sub(r"[^a-zA-Z0-9]+", "_", str(value or "").strip().lower()).strip("_")
+    return normalized[:48] or "evidence"
+
+
 INLINE_CITATION_RE = re.compile(r"\[\d+\]")
+ARTIFACT_CITATION_RE = re.compile(r"\[@([A-Za-z0-9._:-]+)\]")
+STEP_CITATION_RE = re.compile(r"\[@(step_\d+)(?:[#:]([0-9]+))?\]")
 TODO_LINE_RE = re.compile(r"^\s*(?:- \[.\]|-|\*|\d+\.)\s+(.+)$", re.MULTILINE)
 SIGNED_NUMBER_RE = re.compile(r'([:\[,]\s*)\+(\d+(?:\.\d+)?)')
 
@@ -153,21 +160,41 @@ class FinanceAgent:
             role = str(item.get("role") or "unknown")
             content = str(item.get("content") or "").strip()
             summary = str(item.get("summary") or "").strip()
+            referenced_artifact_ids = [
+                str(artifact_id)
+                for artifact_id in (item.get("referenced_artifact_ids") or [])
+                if artifact_id
+            ]
             evidence_refs = item.get("evidence_references") or []
+            cite_keys = [
+                str(ref.get("cite_key"))
+                for ref in evidence_refs[:8]
+                if isinstance(ref, dict) and ref.get("cite_key")
+            ]
             ref_summary = ", ".join(
-                f"[{ref.get('reference_index')}] {ref.get('title')}"
+                f"{ref.get('cite_key') or ref.get('artifact_id')}=>[{ref.get('reference_index')}] {ref.get('title')}"
                 for ref in evidence_refs[:4]
-                if isinstance(ref, dict) and ref.get("title")
+                if isinstance(ref, dict) and ref.get("title") and (ref.get("cite_key") or ref.get("artifact_id"))
             )
             if not content and not summary:
                 continue
             memory_line = summary or content
+            if cite_keys:
+                memory_line = f"{memory_line}\n已使用证据键: {', '.join(cite_keys)}"
+            elif referenced_artifact_ids:
+                memory_line = f"{memory_line}\n已使用证据ID: {', '.join(referenced_artifact_ids[:8])}"
             if ref_summary:
-                memory_line = f"{memory_line}\n证据索引: {ref_summary}"
+                memory_line = f"{memory_line}\n证据映射: {ref_summary}"
             lines.append(f"{index}. {role}: {memory_line}")
         if not lines:
             return ""
-        return "Conversation history:\n" + "\n\n".join(lines) + "\n\n"
+        return (
+            "Conversation history:\n"
+            + "\n\n".join(lines)
+            + "\n\n"
+            + "Reuse prior artifacts whenever they already answer the current question. "
+            + "Only call a subagent when the current question needs missing evidence, a broader time range, or a different capability.\n\n"
+        )
 
     def _execution_message(self, query: str, execution_plan: Dict[str, Any], conversation_history: Optional[List[Dict[str, Any]]] = None) -> str:
         execution_plan_json = json.dumps(execution_plan, ensure_ascii=False)
@@ -483,9 +510,13 @@ class FinanceAgent:
             ]
         )
 
+    def _default_cite_key(self, step_id: str, title: str, index: int) -> str:
+        return f"{step_id}_{_slugify_cite_key(title)}_{index}"
+
     def _artifact_to_runtime(self, artifact: Dict[str, Any], step_id: str, executor_name: str, index: int) -> RuntimeArtifact:
         artifact_type = str(artifact.get("artifact_type") or "other")
         subtype = artifact.get("subtype")
+        title = str(artifact.get("title") or "Untitled artifact")
         raw_content = artifact.get("content") if isinstance(artifact.get("content"), dict) else {}
         content = (
             self._normalize_finance_artifact_content(raw_content)
@@ -494,9 +525,10 @@ class FinanceAgent:
         )
         return RuntimeArtifact(
             artifact_id=str(artifact.get("artifact_id") or f"{step_id}-artifact-{index}"),
+            cite_key=str(artifact.get("cite_key") or self._default_cite_key(step_id, title, index)),
             artifact_type=artifact_type,
             subtype=subtype,
-            title=str(artifact.get("title") or "Untitled artifact"),
+            title=title,
             summary=artifact.get("summary"),
             content=content,
             source=artifact.get("source") if isinstance(artifact.get("source"), dict) else {},
@@ -535,6 +567,7 @@ class FinanceAgent:
                     "high": item.get("high"),
                     "low": item.get("low"),
                     "volume": item.get("volume"),
+                    "change_amount": item.get("change_amount"),
                     "change_percent": item.get("change_percent"),
                 }
             )
@@ -564,10 +597,13 @@ class FinanceAgent:
                         "high": item.get("high"),
                         "low": item.get("low"),
                         "volume": item.get("volume"),
+                        "change_amount": item.get("change_amount"),
+                        "change_percent": item.get("change_percent"),
                     }
                 )
         return RuntimeArtifact(
             artifact_id=f"{step_id}-objective",
+            cite_key=f"{step_id}_{_slugify_cite_key(objective_data.get('symbol') or executor_name)}_objective",
             artifact_type="metric",
             subtype="finance_data",
             title=f"{objective_data.get('symbol') or executor_name} data",
@@ -604,6 +640,8 @@ class FinanceAgent:
                     "high": item.get("high"),
                     "low": item.get("low"),
                     "volume": item.get("volume"),
+                    "change_amount": item.get("change_amount"),
+                    "change_percent": item.get("change_percent"),
                 }
                 for item in raw_series
                 if isinstance(item, dict) and item.get("date") and item.get("close") is not None
@@ -622,6 +660,7 @@ class FinanceAgent:
             summary = f"现价 {result.get('price')}"
         artifact = RuntimeArtifact(
             artifact_id=f"{step_id}-tool-{index}",
+            cite_key=self._default_cite_key(step_id, title_map.get(tool_name, f"{symbol or executor_name} finance data"), index),
             artifact_type="metric",
             subtype="finance_data",
             title=title_map.get(tool_name, f"{symbol or executor_name} finance data"),
@@ -641,6 +680,7 @@ class FinanceAgent:
                 artifacts.append(
                     RuntimeArtifact(
                         artifact_id=f"{step_id}-tool-{index}-period-{offset}",
+                        cite_key=f"{step_id}_{_slugify_cite_key(symbol or executor_name)}_period_{offset}",
                         artifact_type="metric",
                         subtype="finance_data",
                         title=f"{symbol or executor_name} {change.get('window_days') or 'period'}日变化",
@@ -653,6 +693,42 @@ class FinanceAgent:
                     )
                 )
         return artifacts
+
+    def _compact_finance_tool_artifacts(self, artifacts: List[RuntimeArtifact]) -> List[RuntimeArtifact]:
+        if not artifacts:
+            return []
+
+        def score(item: RuntimeArtifact) -> tuple[int, int]:
+            content = item.content or {}
+            series = content.get("series") if isinstance(content.get("series"), list) else []
+            tool_name = str((item.metadata or {}).get("tool_name") or "")
+            rank = 0
+            if tool_name == "Finance_Get_Daily_Bars":
+                rank += 300
+            elif tool_name == "Finance_Get_Period_Change":
+                rank += 220
+            elif tool_name == "Finance_Get_Quote":
+                rank += 120
+            elif tool_name == "Finance_Get_Daily_Price":
+                rank += 80
+            rank += min(len(series), 120)
+            if content.get("period") or content.get("start_date"):
+                rank += 25
+            if content.get("price") is not None or content.get("end_close") is not None:
+                rank += 10
+            return rank, len(series)
+
+        unique: List[RuntimeArtifact] = []
+        seen_signatures: set[str] = set()
+        for artifact in artifacts:
+            signature = self._artifact_signature(artifact)
+            if signature in seen_signatures:
+                continue
+            seen_signatures.add(signature)
+            unique.append(artifact)
+
+        primary = max(unique, key=score)
+        return [primary]
 
     def _artifacts_from_source_list(
         self,
@@ -690,6 +766,7 @@ class FinanceAgent:
             artifacts.append(
                 RuntimeArtifact(
                     artifact_id=f"{step_id}-tool-{index_seed}-source-{offset}",
+                    cite_key=f"{step_id}_{source_type}_{offset}",
                     artifact_type="evidence",
                     subtype=source_type,
                     title=normalized["title"],
@@ -735,6 +812,7 @@ class FinanceAgent:
             }
         return RuntimeArtifact(
             artifact_id=f"{step_id}-legacy-evidence-{index}",
+            cite_key=self._default_cite_key(step_id, normalized["title"], index),
             artifact_type="evidence",
             subtype=evidence_type,
             title=normalized["title"],
@@ -751,14 +829,23 @@ class FinanceAgent:
 
     def _normalize_step_artifacts(self, executor_name: str, step_output: Dict[str, Any], step_id: str) -> List[RuntimeArtifact]:
         artifacts: List[RuntimeArtifact] = []
+        explicit_artifacts = [
+            self._artifact_to_runtime(item, step_id, executor_name, index)
+            for index, item in enumerate(step_output.get("artifacts", []) or [], start=1)
+            if isinstance(item, dict)
+        ]
+        if explicit_artifacts:
+            return explicit_artifacts
+
         tool_results = step_output.get("tool_results", []) or []
         if executor_name == "finance-data-subagent":
+            tool_artifacts: List[RuntimeArtifact] = []
             for index, item in enumerate(tool_results, start=1):
                 if not isinstance(item, dict):
                     continue
                 result = item.get("result")
                 if isinstance(result, dict):
-                    artifacts.extend(
+                    tool_artifacts.extend(
                         self._artifacts_from_finance_tool_result(
                             item.get("tool_name") or "unknown_tool",
                             result,
@@ -767,6 +854,7 @@ class FinanceAgent:
                             index,
                         )
                     )
+            artifacts.extend(self._compact_finance_tool_artifacts(tool_artifacts))
         elif executor_name == "web-search-subagent":
             for index, item in enumerate(tool_results, start=1):
                 if not isinstance(item, dict):
@@ -799,9 +887,6 @@ class FinanceAgent:
                             index,
                         )
                     )
-        for index, item in enumerate(step_output.get("artifacts", []) or [], start=1):
-            if isinstance(item, dict):
-                artifacts.append(self._artifact_to_runtime(item, step_id, executor_name, index))
 
         if not artifacts:
             objective_data = step_output.get("objective_data")
@@ -815,6 +900,7 @@ class FinanceAgent:
                 artifacts.append(
                     RuntimeArtifact(
                         artifact_id=f"{step_id}-chart",
+                        cite_key=f"{step_id}_chart",
                         artifact_type="chart",
                         subtype="visualization",
                         title=str(visualization.get("title") or "Visualization"),
@@ -901,6 +987,7 @@ class FinanceAgent:
         )
         return EvidenceCard(
             id=art.artifact_id or f"ev-{fallback_index}",
+            cite_key=art.cite_key,
             reference_index=art.reference_index,
             evidence_type=evidence_type,
             title=art.title,
@@ -927,12 +1014,52 @@ class FinanceAgent:
         )
         return cards
 
-    def _assign_reference_indices(self, evidence_cards: List[EvidenceCard]) -> Dict[str, int]:
+    def _max_reference_index_from_history(self, conversation_history: Optional[List[Dict[str, Any]]]) -> int:
+        max_index = 0
+        for entry in conversation_history or []:
+            references = entry.get("evidence_references", []) if isinstance(entry, dict) else []
+            for ref in references:
+                if not isinstance(ref, dict):
+                    continue
+                ref_index = ref.get("reference_index")
+                if isinstance(ref_index, int) and ref_index > max_index:
+                    max_index = ref_index
+        return max_index
+
+    def _assign_reference_indices(self, evidence_cards: List[EvidenceCard], start_index: int = 0) -> Dict[str, int]:
         signature_map: Dict[str, int] = {}
-        for index, card in enumerate(evidence_cards, start=1):
+        for index, card in enumerate(evidence_cards, start=start_index + 1):
             card.reference_index = index
             signature_map[self._signature_from_evidence_card(card)] = index
         return signature_map
+
+    def _history_artifact_reference_map(self, conversation_history: Optional[List[Dict[str, Any]]]) -> Dict[str, int]:
+        artifact_to_reference: Dict[str, int] = {}
+        for entry in conversation_history or []:
+            if not isinstance(entry, dict):
+                continue
+            for ref in entry.get("evidence_references", []) or []:
+                if not isinstance(ref, dict):
+                    continue
+                artifact_id = ref.get("artifact_id")
+                reference_index = ref.get("reference_index")
+                if artifact_id and isinstance(reference_index, int):
+                    artifact_to_reference[str(artifact_id)] = reference_index
+        return artifact_to_reference
+
+    def _history_cite_key_reference_map(self, conversation_history: Optional[List[Dict[str, Any]]]) -> Dict[str, int]:
+        cite_key_to_reference: Dict[str, int] = {}
+        for entry in conversation_history or []:
+            if not isinstance(entry, dict):
+                continue
+            for ref in entry.get("evidence_references", []) or []:
+                if not isinstance(ref, dict):
+                    continue
+                cite_key = ref.get("cite_key")
+                reference_index = ref.get("reference_index")
+                if cite_key and isinstance(reference_index, int):
+                    cite_key_to_reference[str(cite_key)] = reference_index
+        return cite_key_to_reference
 
     def preview_plan(
         self,
@@ -1232,6 +1359,7 @@ class FinanceAgent:
                     {
                         "step_id": step["id"],
                         "executor_name": step["executor_name"],
+                        "summary": activity.get("detail"),
                         "activity": activity,
                         "subagent_session": step_outputs[step["id"]].get("subagent_session"),
                     },
@@ -1436,6 +1564,7 @@ class FinanceAgent:
                                     {
                                         "step_id": matched_step["id"],
                                         "executor_name": matched_step["executor_name"],
+                                        "summary": sanitized.get("detail") or "已进入子流程执行。",
                                         "chunk": chunk,
                                     },
                                 )
@@ -1517,6 +1646,7 @@ class FinanceAgent:
                                 {
                                     "step_id": matched_step["id"],
                                     "executor_name": matched_step["executor_name"],
+                                    "summary": progress_detail or step_output.get("summary") or matched_step.get("goal"),
                                     "chunk": content_chunk,
                                 },
                             )
@@ -1574,6 +1704,7 @@ class FinanceAgent:
                             {
                                 "step_id": matched_step["id"],
                                 "executor_name": matched_step["executor_name"],
+                                "summary": "已收到一批结构化结果，正在整理为当前步骤输出。",
                                 "chunk": result_chunk,
                             },
                         )
@@ -1766,16 +1897,27 @@ class FinanceAgent:
         run_id: str,
         answer_markdown: str,
         evidence_cards: List[EvidenceCard],
+        referenced_artifact_ids: Optional[List[str]] = None,
     ) -> ConversationMemoryEntry:
+        referenced_set = {
+            str(artifact_id)
+            for artifact_id in (referenced_artifact_ids or [])
+            if artifact_id
+        }
+        selected_cards = [
+            card for card in evidence_cards
+            if not referenced_set or card.id in referenced_set
+        ]
         references = [
             EvidenceReference(
                 artifact_id=card.id,
+                cite_key=card.cite_key,
                 reference_index=card.reference_index,
                 title=card.title,
                 summary=card.summary or card.snippet[:120],
                 evidence_type=card.evidence_type,
             )
-            for card in evidence_cards[:8]
+            for card in selected_cards[:8]
         ]
         summary = answer_markdown.strip().split("\n")[0][:240] if answer_markdown.strip() else ""
         return ConversationMemoryEntry(
@@ -1899,7 +2041,8 @@ class FinanceAgent:
     def _reference_markdown(self, evidence_cards: List[EvidenceCard]) -> str:
         lines: List[str] = []
         for index, card in enumerate(evidence_cards, start=1):
-            title = card.title or f"Evidence {index}"
+            ref_index = card.reference_index or index
+            title = card.title or f"Evidence {ref_index}"
             source_label = card.source_label or card.evidence_type
             locator = card.locator
             locator_text = title
@@ -1913,28 +2056,133 @@ class FinanceAgent:
             if card.relevance:
                 extras.append(card.relevance)
             lines.append(
-                f"- [{index}] {locator_text}" + (f" | {' | '.join(extras)}" if extras else "")
+                f"- [{ref_index}] {locator_text}" + (f" | {' | '.join(extras)}" if extras else "")
             )
         return "\n".join(lines)
 
-    def _answer_with_references(self, answer_markdown: str, evidence_cards: List[EvidenceCard]) -> str:
+    def _remap_answer_citations(
+        self,
+        answer_markdown: str,
+        referenced_artifact_ids: List[str],
+        evidence_cards: List[EvidenceCard],
+        runtime_artifacts: Optional[List[RuntimeArtifact]] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
         answer = (answer_markdown or "").strip()
+        if not answer or not evidence_cards:
+            history_map = self._history_artifact_reference_map(conversation_history)
+            history_cite_map = self._history_cite_key_reference_map(conversation_history)
+            if not answer or not history_map:
+                if not answer or not history_cite_map:
+                    return answer
+                return ARTIFACT_CITATION_RE.sub(
+                    lambda match: f"[{history_cite_map.get(match.group(1), match.group(1))}]"
+                    if match.group(1) in history_cite_map
+                    else match.group(0),
+                    answer,
+                )
+            return ARTIFACT_CITATION_RE.sub(
+                lambda match: f"[{history_cite_map.get(match.group(1), history_map.get(match.group(1), match.group(1)))}]"
+                if match.group(1) in history_map or match.group(1) in history_cite_map
+                else match.group(0),
+                answer,
+            )
+
+        artifact_to_reference: Dict[str, int] = self._history_artifact_reference_map(conversation_history)
+        cite_key_to_reference: Dict[str, int] = self._history_cite_key_reference_map(conversation_history)
+        step_to_references: Dict[str, List[int]] = {}
+        title_to_reference: Dict[str, int] = {}
+        for card in evidence_cards:
+            if card.id and card.reference_index:
+                artifact_to_reference[card.id] = card.reference_index
+            if card.cite_key and card.reference_index:
+                cite_key_to_reference[card.cite_key] = card.reference_index
+            if card.title and card.reference_index:
+                title_to_reference[card.title] = card.reference_index
+        signature_to_reference = {
+            self._signature_from_evidence_card(card): card.reference_index
+            for card in evidence_cards
+            if card.reference_index
+        }
+        for artifact in runtime_artifacts or []:
+            signature = self._artifact_signature(artifact)
+            reference_index = signature_to_reference.get(signature)
+            if artifact.step_id and reference_index:
+                step_to_references.setdefault(str(artifact.step_id), []).append(reference_index)
+        step_to_references = {
+            step_id: sorted(set(refs))
+            for step_id, refs in step_to_references.items()
+        }
+
+        def artifact_replacer(match: re.Match[str]) -> str:
+            citation_key = match.group(1)
+            reference_index = cite_key_to_reference.get(citation_key)
+            if reference_index is None:
+                reference_index = artifact_to_reference.get(citation_key)
+            if reference_index is None:
+                reference_index = title_to_reference.get(citation_key)
+            return f"[{reference_index}]" if reference_index is not None else match.group(0)
+
+        def step_replacer(match: re.Match[str]) -> str:
+            step_id = match.group(1)
+            ordinal = int(match.group(2) or "1")
+            refs = step_to_references.get(step_id, [])
+            if not refs:
+                return match.group(0)
+            target_index = refs[min(max(ordinal - 1, 0), len(refs) - 1)]
+            return f"[{target_index}]"
+
+        remapped_answer = STEP_CITATION_RE.sub(step_replacer, answer)
+        remapped_answer = ARTIFACT_CITATION_RE.sub(artifact_replacer, remapped_answer)
+
+        if ARTIFACT_CITATION_RE.search(answer) or STEP_CITATION_RE.search(answer):
+            return remapped_answer
+
+        if not referenced_artifact_ids:
+            return remapped_answer
+
+        local_to_global: Dict[int, int] = {}
+        for local_index, artifact_id in enumerate(referenced_artifact_ids, start=1):
+            reference_index = artifact_to_reference.get(artifact_id)
+            if reference_index is None:
+                reference_index = title_to_reference.get(artifact_id)
+            if reference_index is not None:
+                local_to_global[local_index] = reference_index
+
+        if not local_to_global:
+            return remapped_answer
+
+        def replacer(match: re.Match[str]) -> str:
+            local_index = int(match.group(1))
+            return f"[{local_to_global.get(local_index, local_index)}]"
+
+        return re.sub(r"(?<!\])\[(\d+)\](?!\()", replacer, remapped_answer)
+
+    def _answer_with_references(
+        self,
+        answer_markdown: str,
+        evidence_cards: List[EvidenceCard],
+        referenced_artifact_ids: Optional[List[str]] = None,
+        runtime_artifacts: Optional[List[RuntimeArtifact]] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
+        answer = self._remap_answer_citations(
+            answer_markdown,
+            referenced_artifact_ids or [],
+            evidence_cards,
+            runtime_artifacts=runtime_artifacts,
+            conversation_history=conversation_history,
+        )
         if not evidence_cards:
             return answer
 
         reference_block = self._reference_markdown(evidence_cards)
         has_reference_section = bool(re.search(r"(^|\n)#{1,6}\s*参考文献", answer))
-        has_inline_citations = bool(INLINE_CITATION_RE.search(answer)) or "[ref:" in answer
-
-        preface = ""
-        if not has_inline_citations:
-            artifact_refs = "".join(f"[{card.reference_index or index}]" for index, card in enumerate(evidence_cards[:4], start=1))
-            preface = f"\n\n证据引用见参考文献 {artifact_refs}。"
 
         if has_reference_section:
             return answer
 
-        return f"{answer}{preface}\n\n## 参考文献\n{reference_block}".strip()
+        return f"{answer}\n\n## 参考文献\n{reference_block}".strip()
 
     def _build_execution_trace(
         self,
@@ -2034,6 +2282,7 @@ class FinanceAgent:
         execution: Dict[str, Any],
         message_id: Optional[str] = None,
         request_id: Optional[str] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
         thinking_mode: bool = True,
     ) -> ChatResponse:
         execution_plan = execution["plan"]
@@ -2042,11 +2291,21 @@ class FinanceAgent:
         raw_runtime_events = execution.get("raw_runtime_events", [])
         step_status_map = execution["step_status"]
         step_outputs = execution["step_outputs"]
+        reference_offset = self._max_reference_index_from_history(conversation_history)
         runtime_steps = self._build_runtime_steps(execution_plan, step_status_map, step_outputs)
         runtime_artifacts = self._build_runtime_artifacts(execution_plan, step_outputs)
         evidence_cards = self._build_evidence_cards(runtime_artifacts)
-        evidence_reference_map = self._assign_reference_indices(evidence_cards)
-        answer_markdown = self._answer_with_references(parsed.get("final_answer_markdown", ""), evidence_cards)
+        evidence_reference_map = self._assign_reference_indices(evidence_cards, start_index=reference_offset)
+        for artifact in runtime_artifacts:
+            signature = self._artifact_signature(artifact)
+            artifact.reference_index = evidence_reference_map.get(signature)
+        answer_markdown = self._answer_with_references(
+            parsed.get("final_answer_markdown", ""),
+            evidence_cards,
+            referenced_artifact_ids=parsed.get("referenced_artifact_ids", []),
+            runtime_artifacts=runtime_artifacts,
+            conversation_history=conversation_history,
+        )
         subagent_sessions = self._build_subagent_sessions(execution_plan, step_status_map, step_outputs)
         effective_message_id = message_id or str(uuid4())
         message_memory = self._build_message_memory(
@@ -2054,6 +2313,7 @@ class FinanceAgent:
             effective_message_id,
             answer_markdown,
             evidence_cards,
+            referenced_artifact_ids=parsed.get("referenced_artifact_ids", []),
         )
 
         blocks: List[ContentBlock] = [
@@ -2227,7 +2487,13 @@ class FinanceAgent:
             enable_web_search=enable_web_search,
             enable_visualization=enable_visualization,
         )
-        return self._build_response(execution, request_id=request_id, thinking_mode=thinking_mode)
+        return self._build_response(
+            execution,
+            request_id=request_id,
+            conversation_history=conversation_history,
+            thinking_mode=thinking_mode,
+        )
+
 
     def _sse_event(self, event_name: str, payload: Dict[str, Any]) -> str:
         return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -2309,6 +2575,7 @@ class FinanceAgent:
                     execution=execution,
                     message_id=message_id,
                     request_id=effective_request_id,
+                    conversation_history=conversation_history,
                     thinking_mode=thinking_mode,
                 )
                 emit("completed", dump_model(response))

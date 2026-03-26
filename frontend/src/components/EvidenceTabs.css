@@ -375,10 +375,60 @@
   background: color-mix(in srgb, var(--color-finance) 8%, transparent);
 }
 
+.finance-chart-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.finance-chart-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.finance-chart-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  color: var(--color-text-dim);
+}
+
+.finance-chart-legend-swatch {
+  width: 16px;
+  height: 2px;
+  border-radius: 999px;
+  display: inline-block;
+}
+
+.finance-chart-legend-swatch.price {
+  background: var(--color-finance);
+}
+
+.finance-chart-legend-swatch.change {
+  background: #c97a2b;
+}
+
 .finance-chart-value {
   font-size: 11px;
   font-weight: 600;
   color: var(--color-finance);
+}
+
+.finance-chart-change {
+  font-weight: 700;
+}
+
+.finance-chart-change.up {
+  color: #8c5b19;
+}
+
+.finance-chart-change.down {
+  color: #7b3f00;
 }
 
 .finance-chart-svg {
@@ -398,14 +448,29 @@
   stroke-linejoin: round;
 }
 
+.finance-chart-line.secondary {
+  stroke: #c97a2b;
+  stroke-width: 1.8;
+  stroke-dasharray: 6 4;
+  opacity: 0.95;
+}
+
 .finance-chart-dot {
   fill: var(--color-finance);
   cursor: pointer;
   transition: transform var(--duration-fast), fill var(--duration-fast);
 }
 
+.finance-chart-dot.secondary {
+  fill: #c97a2b;
+}
+
 .finance-chart-dot.active {
   fill: color-mix(in srgb, var(--color-finance) 70%, black);
+}
+
+.finance-chart-dot.secondary.active {
+  fill: #9d5b13;
 }
 
 .finance-chart-dot:hover {
@@ -429,6 +494,18 @@
   color: var(--color-finance);
   border: 1px solid color-mix(in srgb, var(--color-finance) 25%, transparent);
   background: color-mix(in srgb, var(--color-finance) 8%, transparent);
+}
+
+.finance-tooltip-pill.up {
+  color: #8c5b19;
+  border-color: color-mix(in srgb, #c97a2b 30%, transparent);
+  background: color-mix(in srgb, #c97a2b 10%, transparent);
+}
+
+.finance-tooltip-pill.down {
+  color: #7b3f00;
+  border-color: color-mix(in srgb, #b9652a 30%, transparent);
+  background: color-mix(in srgb, #b9652a 10%, transparent);
 }
 
 .finance-chart-axis {

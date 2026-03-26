@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta
+from functools import lru_cache
 from typing import Any, Dict, List, Optional
 
 import yfinance as yf
@@ -233,12 +234,18 @@ def _build_daily_bars(hist_df) -> List[Dict[str, Any]]:
 
     hist = _normalize_hist_index(hist_df)
     result: List[Dict[str, Any]] = []
+    previous_close: Optional[float] = None
     for idx, row in hist.iterrows():
         open_price = _safe_float(row.get("Open"))
         high_price = _safe_float(row.get("High"))
         low_price = _safe_float(row.get("Low"))
         close_price = _safe_float(row.get("Close"))
         volume = _safe_int(row.get("Volume"))
+        change_amount = None
+        change_percent = None
+        if close_price is not None and previous_close not in (None, 0):
+            change_amount = close_price - previous_close
+            change_percent = (change_amount / previous_close) * 100
         result.append(
             {
                 "date": idx.strftime("%Y-%m-%d"),
@@ -247,8 +254,11 @@ def _build_daily_bars(hist_df) -> List[Dict[str, Any]]:
                 "low": round(low_price, 4) if low_price is not None else None,
                 "close": round(close_price, 4) if close_price is not None else None,
                 "volume": volume,
+                "change_amount": round(change_amount, 4) if change_amount is not None else None,
+                "change_percent": f"{change_percent:+.2f}%" if change_percent is not None else None,
             }
         )
+        previous_close = close_price
     return result
 
 
@@ -260,6 +270,7 @@ def _error_response(symbol: Optional[str], message: str) -> Dict[str, Any]:
     }
 
 
+@lru_cache(maxsize=256)
 def _fetch_quote_payload(symbol: str) -> Dict[str, Any]:
     normalized_symbol = _normalize_symbol(symbol)
     ticker = yf.Ticker(normalized_symbol)
@@ -295,6 +306,7 @@ def _fetch_quote_payload(symbol: str) -> Dict[str, Any]:
     }
 
 
+@lru_cache(maxsize=256)
 def _fetch_period_change_payload(symbol: str, window_days: int) -> Dict[str, Any]:
     if window_days not in SUPPORTED_WINDOWS:
         return _error_response(symbol, f"仅支持窗口: {SUPPORTED_WINDOWS}")
@@ -332,6 +344,7 @@ def _fetch_period_change_payload(symbol: str, window_days: int) -> Dict[str, Any
     }
 
 
+@lru_cache(maxsize=512)
 def _fetch_daily_price_payload(symbol: str, date: str) -> Dict[str, Any]:
     normalized_symbol = _normalize_symbol(symbol)
     normalized_date = _validate_date_str(date)
@@ -367,6 +380,7 @@ def _fetch_daily_price_payload(symbol: str, date: str) -> Dict[str, Any]:
     }
 
 
+@lru_cache(maxsize=512)
 def _fetch_daily_bars_payload(symbol: str, start_date: str, end_date: str) -> Dict[str, Any]:
     normalized_symbol = _normalize_symbol(symbol)
     normalized_start = _validate_date_str(start_date)
@@ -500,4 +514,3 @@ def finance_api_tool(query: str) -> Dict[str, Any]:
         return _fetch_quote_payload(symbol)
     except Exception as exc:  # pragma: no cover
         return _error_response(symbol, f"yfinance 查询失败: {exc}")
-
